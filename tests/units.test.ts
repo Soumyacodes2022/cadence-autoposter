@@ -1,0 +1,108 @@
+import { describe, expect, it } from "vitest";
+import { decrypt, encrypt, sign, unsign } from "@/lib/crypto";
+import { classifyNetworkError, classifyResponse, parseRetryAfter } from "@/lib/linkedin/classify";
+import { escapeCommentary } from "@/lib/linkedin/format";
+import { redact } from "@/lib/log";
+import { contentHash } from "@/lib/posts";
+import { retryDelaySeconds } from "@/lib/retry";
+
+describe("token storage", () => {
+  it("round-trips without keeping plaintext", () => {
+    const sealed = encrypt("secret-token", "workspace-a");
+    expect(sealed).not.toContain("secret-token");
+    expect(decrypt(sealed, "workspace-a")).toBe("secret-token");
+  });
+
+  it("rejects tampering and use in another workspace", () => {
+    const sealed = encrypt("secret-token", "workspace-a");
+    const [version, iv, tag, body] = sealed.split(".");
+    const flipped = Buffer.from(body!, "base64url");
+    flipped[0]! ^= 1;
+    expect(() => decrypt([version, iv, tag, flipped.toString("base64url")].join("."), "workspace-a")).toThrow();
+    expect(() => decrypt(sealed, "workspace-b")).toThrow();
+  });
+
+  it("detects a forged session cookie", () => {
+    const cookie = sign("abc");
+    expect(unsign(cookie)).toBe("abc");
+    expect(unsign(cookie.replace("abc", "abd"))).toBeNull();
+  });
+
+  it("keeps secrets out of logs", () => {
+    expect(redact({ accessToken: "x", nested: { client_secret: "y", ok: 1 } })).toEqual({
+      accessToken: "[redacted]",
+      nested: { client_secret: "[redacted]", ok: 1 },
+    });
+  });
+});
+
+describe("retry delays", () => {
+  const delay = (attempt: number, retryAfterSeconds?: number) =>
+    retryDelaySeconds({ attempt, baseSeconds: 30, maxSeconds: 900, retryAfterSeconds, random: () => 0 });
+
+  it("doubles each time and stops at the cap", () => {
+    expect([1, 2, 3, 4, 5, 10].map((n) => delay(n))).toEqual([30, 60, 120, 240, 480, 900]);
+  });
+
+  it("never retries sooner than Retry-After", () => {
+    expect(delay(1, 600)).toBe(600);
+  });
+
+  it("reads both Retry-After formats", () => {
+    expect(parseRetryAfter("12")).toBe(12);
+    expect(parseRetryAfter(new Date(10_000).toUTCString(), 4_000)).toBe(6);
+    expect(parseRetryAfter(null)).toBeUndefined();
+  });
+});
+
+describe("classifying LinkedIn's answers", () => {
+  const classify = (status: number, body = "{}", attempt = 1, headers: Record<string, string> = {}) =>
+    classifyResponse(status, new Headers(headers), body, attempt);
+
+  it("reads the post id from a 201", () => {
+    expect(classify(201, "", 1, { "x-restli-id": "urn:li:share:1" })).toEqual({
+      kind: "published",
+      urn: "urn:li:share:1",
+    });
+  });
+
+  it.each([409, 429, 500, 503])("retries HTTP %i", (status) => {
+    expect(classify(status).kind).toBe("retryable");
+  });
+
+  it.each([400, 401, 403, 422])("fails HTTP %i for good", (status) => {
+    expect(classify(status).kind).toBe("permanent");
+  });
+
+  it.each([408, 502, 504])("does not guess after HTTP %i", (status) => {
+    expect(classify(status).kind).toBe("unknown");
+  });
+
+  it("treats a duplicate rejection on a retry as proof it is live", () => {
+    const body = JSON.stringify({ message: "Content is a duplicate of urn:li:share:99" });
+    expect(classify(422, body, 2)).toMatchObject({ kind: "published", urn: "urn:li:share:99", reconciled: true });
+    expect(classify(422, body, 1)).toMatchObject({ kind: "permanent", code: "DUPLICATE_CONTENT" });
+  });
+
+  it("separates 'never sent' from 'sent but unanswered'", () => {
+    expect(classifyNetworkError({ cause: { code: "ECONNREFUSED" } }).kind).toBe("retryable");
+    expect(classifyNetworkError({ cause: { code: "ECONNRESET" } }).kind).toBe("unknown");
+    expect(classifyNetworkError({ name: "TimeoutError" }).kind).toBe("unknown");
+  });
+});
+
+describe("post text", () => {
+  it("escapes LinkedIn's reserved characters but keeps hashtags", () => {
+    expect(escapeCommentary("Shipped (v2) *today* #build_in_public")).toBe(
+      "Shipped \\(v2\\) \\*today\\* #build_in_public",
+    );
+    expect(escapeCommentary("a\\b [x] {y} <z> @me ~ | # end_")).toBe(
+      "a\\\\b \\[x\\] \\{y\\} \\<z\\> \\@me \\~ \\| \\# end\\_",
+    );
+  });
+
+  it("ignores whitespace when comparing content", () => {
+    expect(contentHash("hello  world\n")).toBe(contentHash("hello world"));
+    expect(contentHash("hello world!")).not.toBe(contentHash("hello world"));
+  });
+});

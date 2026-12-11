@@ -1,0 +1,42 @@
+{
+  "name": "cadence-linkedin-scheduler",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Schedule a LinkedIn post and publish it exactly when due, with safe retries and duplicate protection.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "tsx scripts/dev.ts",
+    "dev:web": "next dev",
+    "worker": "tsx src/worker/main.ts",
+    "db:migrate": "tsx scripts/migrate.ts",
+    "build": "next build",
+    "start": "tsx scripts/start.ts",
+    "start:web": "next start",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "geist": "^1.10.0",
+    "lucide-react": "^1.90.0",
+    "next": "^16.5.1",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsx": "^4.23.15",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^22.19.0",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.2.0",
+    "embedded-postgres": "18.7.0-beta.19",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
