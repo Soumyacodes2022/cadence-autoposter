@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { config } from "@/lib/config";
-import { getConnection, readAccessToken, type Connection } from "@/lib/connections";
+import { getConnection, isExpired, readAccessToken, type Connection } from "@/lib/connections";
 import { db, transaction } from "@/lib/db";
-import { classifyNetworkError } from "@/lib/linkedin/classify";
-import type { Provider, Publisher, PublishResult } from "@/lib/linkedin/types";
+import { classifyNetworkError } from "@/lib/platforms/shared";
+import { PLATFORM_LABEL, type Platform, type Publisher, type PublishResult } from "@/lib/platforms/types";
 import { log } from "@/lib/log";
 import { addEvent, type EventLevel, type PostRow } from "@/lib/posts";
 import { retryDelaySeconds } from "@/lib/retry";
@@ -11,7 +11,7 @@ import { retryDelaySeconds } from "@/lib/retry";
 /** Comfortably longer than the publish timeout, so a live request keeps its lease. */
 export const LEASE_SECONDS = 90;
 
-export type Publishers = Record<Provider, Publisher>;
+export type Publishers = Record<Platform | "demo", Publisher>;
 
 /**
  * Atomically takes one due post. SKIP LOCKED lets any number of workers poll
@@ -79,13 +79,13 @@ async function preflight(post: PostRow): Promise<Preflight> {
     result: { kind: "permanent", code, message },
   });
 
-  const connection = await getConnection(post.workspace_id);
+  const connection = await getConnection(post.workspace_id, post.platform);
   if (!connection) return fail("NOT_CONNECTED", "The account was disconnected before publish time.");
-  if (connection.member_sub !== post.author_sub || connection.provider !== post.provider) {
+  if (connection.account_id !== post.author_id || connection.mode !== post.mode) {
     return fail("ACCOUNT_CHANGED", "A different account is connected now, so nothing was published.");
   }
-  if (connection.token_expires_at <= new Date()) {
-    return fail("TOKEN_EXPIRED", "LinkedIn access expired. Reconnect, then retry.");
+  if (isExpired(connection)) {
+    return fail("TOKEN_EXPIRED", `${PLATFORM_LABEL[post.platform]} access expired. Reconnect, then retry.`);
   }
   try {
     return { ok: true, token: readAccessToken(connection), connection };
@@ -108,17 +108,18 @@ export async function processPost(post: PostRow, publishers: Publishers): Promis
     log.warn("post.lease_lost", { postId: post.id });
     return;
   }
-  const target = post.provider === "simulator" ? "the simulator" : "LinkedIn";
+  const target = post.mode === "demo" ? "the demo simulator" : PLATFORM_LABEL[post.platform];
   await addEvent(db(), post.id, "attempt", "info", `Attempt ${post.attempt_count}: sending to ${target}`);
-  log.info("post.attempt", { postId: post.id, attempt: post.attempt_count, provider: post.provider });
+  log.info("post.attempt", { postId: post.id, attempt: post.attempt_count, platform: post.platform, mode: post.mode });
 
-  const result = await publishers[post.provider]({
+  const result = await publishers[post.mode === "demo" ? "demo" : post.platform]({
+    platform: post.platform,
     accessToken: ready.token,
-    authorSub: post.author_sub,
+    accountId: post.author_id,
     content: post.content,
     scenario: post.simulate_scenario,
     attempt: post.attempt_count,
-  }).catch(classifyNetworkError);
+  }).catch((error) => classifyNetworkError(error, PLATFORM_LABEL[post.platform]));
 
   await applyResult(post, result);
 }
@@ -153,7 +154,7 @@ function decide(post: PostRow, result: PublishResult): Outcome {
       const delaySeconds = retryDelaySeconds({
         // Count from the latest manual retry so the delays start small again.
         attempt: post.attempt_count - (post.max_attempts - retry.maxAttempts),
-        baseSeconds: post.provider === "simulator" ? retry.simulatorBaseSeconds : retry.baseSeconds,
+        baseSeconds: post.mode === "demo" ? retry.simulatorBaseSeconds : retry.baseSeconds,
         maxSeconds: retry.maxSeconds,
         retryAfterSeconds: result.retryAfterSeconds,
       });
@@ -185,7 +186,7 @@ async function applyResult(post: PostRow, result: PublishResult): Promise<void> 
 
   await transaction(async (client) => {
     const { rowCount } = await client.query(
-      `UPDATE posts SET status = $3, linkedin_post_urn = $4, outcome_unknown = $5,
+      `UPDATE posts SET status = $3, remote_post_id = $4, outcome_unknown = $5,
               published_at = CASE WHEN $3 = 'published' THEN now() END,
               next_attempt_at = now() + make_interval(secs => $6),
               last_error_code = $7, last_error_message = $8,
@@ -209,7 +210,7 @@ async function applyResult(post: PostRow, result: PublishResult): Promise<void> 
       // the truth, so record it and lift the "needs review" flag.
       if (result.kind !== "published") return;
       const late = await client.query(
-        `UPDATE posts SET status = 'published', linkedin_post_urn = $2, published_at = now(), outcome_unknown = false,
+        `UPDATE posts SET status = 'published', remote_post_id = $2, published_at = now(), outcome_unknown = false,
                 last_error_code = NULL, last_error_message = NULL, updated_at = now()
          WHERE id = $1 AND outcome_unknown`,
         [post.id, urn],
@@ -225,7 +226,7 @@ async function applyResult(post: PostRow, result: PublishResult): Promise<void> 
     });
   });
 
-  const record = { postId: post.id, attempt: post.attempt_count, status: outcome.status, errorCode: code, httpStatus };
+  const record = { postId: post.id, platform: post.platform, attempt: post.attempt_count, status: outcome.status, errorCode: code, httpStatus };
   if (outcome.level === "error") log.error(`post.${outcome.event}`, record);
   else if (outcome.level === "warn") log.warn(`post.${outcome.event}`, record);
   else log.info(`post.${outcome.event}`, record);

@@ -1,34 +1,37 @@
+import { z } from "zod";
 import { config } from "@/lib/config";
-import { deleteConnection, getConnection, saveConnection } from "@/lib/connections";
+import { deleteConnection, saveConnection } from "@/lib/connections";
 import { randomToken } from "@/lib/crypto";
 import { AppError } from "@/lib/errors";
-import { requireWorkspace, route } from "@/lib/http";
+import { parseBody, requireWorkspace, route } from "@/lib/http";
 import { log } from "@/lib/log";
+import { PLATFORMS, PLATFORM_LABEL, isPlatform } from "@/lib/platforms/types";
 import { ensureWorkspaceId } from "@/lib/session";
 
-/** Connects the simulator. Real LinkedIn goes through /api/oauth. */
-export const POST = route(async () => {
+/** Connects a demo account. Real accounts go through /api/oauth. */
+export const POST = route(async (request) => {
   if (!config.simulatorEnabled) throw new AppError(404, "NOT_FOUND", "Demo mode is turned off.");
+  const { platform } = await parseBody(request, z.object({ platform: z.enum(PLATFORMS) }));
   const workspaceId = await ensureWorkspaceId();
-  if ((await getConnection(workspaceId))?.provider === "linkedin") {
-    throw new AppError(409, "ALREADY_CONNECTED", "Disconnect LinkedIn before switching to demo mode.");
-  }
   await saveConnection({
     workspaceId,
-    provider: "simulator",
-    memberSub: `sim-${workspaceId}`,
-    displayName: "Demo Author",
+    platform,
+    mode: "demo",
+    accountId: `demo-${platform}-${workspaceId}`,
+    displayName: platform === "linkedin" ? "Demo Author" : "Demo Page",
     avatarUrl: null,
     // Not a real credential, but it takes the same encrypted path as one.
     accessToken: randomToken(),
-    scopes: "simulated",
+    scopes: "demo",
     expiresInSeconds: 400 * 86_400,
   });
-  log.info("connection.simulator", { workspaceId });
+  log.info("connection.demo", { workspaceId, platform: PLATFORM_LABEL[platform] });
 });
 
-export const DELETE = route(async () => {
+export const DELETE = route(async (request) => {
   const workspaceId = await requireWorkspace();
-  await deleteConnection(workspaceId);
-  log.info("connection.removed", { workspaceId });
+  const platform = new URL(request.url).searchParams.get("platform") ?? "";
+  if (!isPlatform(platform)) throw new AppError(400, "INVALID_INPUT", "Unknown platform.");
+  await deleteConnection(workspaceId, platform);
+  log.info("connection.removed", { workspaceId, platform });
 });

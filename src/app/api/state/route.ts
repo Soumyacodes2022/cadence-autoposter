@@ -1,32 +1,46 @@
 import { config } from "@/lib/config";
-import { getConnection } from "@/lib/connections";
+import { isExpired, listConnections } from "@/lib/connections";
 import { db } from "@/lib/db";
 import { route } from "@/lib/http";
-import { listPosts } from "@/lib/posts";
+import { pendingPageChoice } from "@/lib/oauth";
+import { PLATFORMS } from "@/lib/platforms/types";
+import { listPosts, type PostRow } from "@/lib/posts";
 import { readWorkspaceId } from "@/lib/session";
 import type { AppState } from "@/lib/view";
 
 export const dynamic = "force-dynamic";
 
+/** Where to look at the post once it is live. Demo posts have nowhere to go. */
+function postUrl(post: PostRow): string | null {
+  if (post.mode === "demo" || !post.remote_post_id) return null;
+  return post.platform === "linkedin"
+    ? `https://www.linkedin.com/feed/update/${post.remote_post_id}/`
+    : `https://www.facebook.com/${post.remote_post_id}`;
+}
+
 export const GET = route(async () => {
   const workspaceId = await readWorkspaceId();
-  const connection = workspaceId ? await getConnection(workspaceId) : null;
+  const connections = workspaceId ? await listConnections(workspaceId) : [];
   const posts = workspaceId ? await listPosts(workspaceId) : [];
+  const pageChoice = workspaceId ? await pendingPageChoice(workspaceId) : null;
   const { rowCount } = await db().query(
     "SELECT 1 FROM worker_heartbeats WHERE last_seen_at > now() - interval '15 seconds' LIMIT 1",
   );
 
   const state: AppState = {
-    connection: connection && {
-      provider: connection.provider,
+    connections: connections.map((connection) => ({
+      platform: connection.platform,
+      mode: connection.mode,
       name: connection.display_name,
       avatarUrl: connection.avatar_url,
-      expiresAt: connection.token_expires_at.toISOString(),
-      expired: connection.token_expires_at <= new Date(),
-    },
+      expiresAt: connection.token_expires_at?.toISOString() ?? null,
+      expired: isExpired(connection),
+    })),
+    pageChoice,
     posts: posts.map(({ post, events }) => ({
       id: post.id,
-      provider: post.provider,
+      platform: post.platform,
+      mode: post.mode,
       content: post.content,
       status: post.status,
       scheduledAt: post.scheduled_at.toISOString(),
@@ -35,11 +49,8 @@ export const GET = route(async () => {
       attemptCount: post.attempt_count,
       maxAttempts: post.max_attempts,
       outcomeUnknown: post.outcome_unknown,
-      url:
-        post.provider === "linkedin" && post.linkedin_post_urn
-          ? `https://www.linkedin.com/feed/update/${post.linkedin_post_urn}/`
-          : null,
-      urn: post.linkedin_post_urn,
+      url: postUrl(post),
+      remoteId: post.remote_post_id,
       error: post.last_error_message,
       scenario: post.simulate_scenario,
       events: events.map((event) => ({
@@ -51,9 +62,13 @@ export const GET = route(async () => {
     })),
     workerOnline: Boolean(rowCount),
     settings: {
-      simulatorEnabled: config.simulatorEnabled,
-      hasServerApp: Boolean(config.linkedinClientId && config.linkedinClientSecret),
-      redirectUri: config.redirectUri,
+      demoEnabled: config.simulatorEnabled,
+      platforms: Object.fromEntries(
+        PLATFORMS.map((platform) => [
+          platform,
+          { hasServerApp: Boolean(config.platformApp(platform)), redirectUri: config.redirectUri(platform) },
+        ]),
+      ) as AppState["settings"]["platforms"],
     },
     now: new Date().toISOString(),
   };

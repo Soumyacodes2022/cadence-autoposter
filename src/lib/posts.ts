@@ -1,10 +1,10 @@
 import type pg from "pg";
 import { config } from "./config";
-import { getConnection } from "./connections";
+import { getConnection, isExpired, type Connection } from "./connections";
 import { sha256 } from "./crypto";
 import { db, transaction } from "./db";
 import { AppError } from "./errors";
-import type { Provider, Scenario } from "./linkedin/types";
+import { PLATFORM_LABEL, type Mode, type Platform, type Scenario } from "./platforms/types";
 import { log } from "./log";
 
 export type PostStatus = "scheduled" | "processing" | "published" | "failed";
@@ -13,8 +13,9 @@ export type EventLevel = "info" | "success" | "warn" | "error";
 export type PostRow = {
   id: string;
   workspace_id: string;
-  provider: Provider;
-  author_sub: string;
+  platform: Platform;
+  mode: Mode;
+  author_id: string;
   content: string;
   content_hash: string;
   scheduled_at: Date;
@@ -26,7 +27,7 @@ export type PostRow = {
   lock_expires_at: Date | null;
   send_started_at: Date | null;
   outcome_unknown: boolean;
-  linkedin_post_urn: string | null;
+  remote_post_id: string | null;
   published_at: Date | null;
   last_error_code: string | null;
   last_error_message: string | null;
@@ -60,32 +61,39 @@ export async function addEvent(
   ]);
 }
 
-async function findByIdempotencyKey(workspaceId: string, key: string) {
-  const { rows } = await db().query<PostRow>("SELECT * FROM posts WHERE workspace_id = $1 AND idempotency_key = $2", [
-    workspaceId,
-    key,
-  ]);
-  return rows[0] ?? null;
+async function findByKeys(workspaceId: string, keys: string[]) {
+  const { rows } = await db().query<PostRow>(
+    "SELECT * FROM posts WHERE workspace_id = $1 AND idempotency_key = ANY($2)",
+    [workspaceId, keys],
+  );
+  return rows;
 }
 
-async function requireUsableConnection(workspaceId: string, notBefore: Date) {
-  const connection = await getConnection(workspaceId);
-  if (!connection) throw new AppError(409, "NOT_CONNECTED", "Connect an account before scheduling.");
-  if (connection.token_expires_at <= notBefore) {
-    throw new AppError(409, "TOKEN_EXPIRES_FIRST", "Your LinkedIn access expires before then. Reconnect first.");
+async function requireUsableConnection(workspaceId: string, platform: Platform, notBefore: Date) {
+  const connection = await getConnection(workspaceId, platform);
+  const label = PLATFORM_LABEL[platform];
+  if (!connection) throw new AppError(409, "NOT_CONNECTED", `Connect ${label} before scheduling.`);
+  if (connection.token_expires_at && connection.token_expires_at <= notBefore) {
+    throw new AppError(409, "TOKEN_EXPIRES_FIRST", `Your ${label} access expires before then. Reconnect first.`);
   }
   return connection;
 }
 
-export async function createPost(input: {
+/** One post per chosen platform, created together or not at all. */
+export async function createPosts(input: {
   workspaceId: string;
+  platforms: Platform[];
   content: string;
   scheduledAt: Date;
   idempotencyKey: string;
   scenario?: Scenario | null;
-}): Promise<{ post: PostRow; replayed: boolean }> {
-  const replay = await findByIdempotencyKey(input.workspaceId, input.idempotencyKey);
-  if (replay) return { post: replay, replayed: true };
+}): Promise<{ posts: PostRow[]; replayed: boolean }> {
+  const platforms = [...new Set(input.platforms)];
+  if (!platforms.length) throw new AppError(400, "NO_PLATFORM", "Choose where to publish.");
+
+  const keyFor = (platform: Platform) => `${input.idempotencyKey}:${platform}`;
+  const replay = await findByKeys(input.workspaceId, platforms.map(keyFor));
+  if (replay.length === platforms.length) return { posts: replay, replayed: true };
 
   const content = normalizeContent(input.content);
   if (!content) throw new AppError(400, "EMPTY_CONTENT", "Write something to publish.");
@@ -99,56 +107,74 @@ export async function createPost(input: {
     throw new AppError(400, "TOO_FAR", "Pick a time within the next year.");
   }
 
-  const connection = await requireUsableConnection(input.workspaceId, input.scheduledAt);
   const hash = contentHash(content);
+  const targets: { platform: Platform; connection: Connection }[] = [];
+  for (const platform of platforms) {
+    const connection = await requireUsableConnection(input.workspaceId, platform, input.scheduledAt);
+    const label = PLATFORM_LABEL[platform];
 
-  const { rows: counts } = await db().query<{ pending: number; recent: number }>(
-    `SELECT
-       count(*) FILTER (WHERE status IN ('scheduled', 'processing'))::int AS pending,
-       count(*) FILTER (WHERE status = 'published' AND content_hash = $3
-                          AND published_at > now() - interval '24 hours')::int AS recent
-     FROM posts WHERE workspace_id = $1 AND author_sub = $2`,
-    [input.workspaceId, connection.member_sub, hash],
-  );
-  if (counts[0]!.recent > 0) {
-    throw new AppError(409, "DUPLICATE_POST", "You published this exact text in the last 24 hours.");
-  }
-  if (counts[0]!.pending >= MAX_PENDING_PER_WORKSPACE) {
-    throw new AppError(429, "TOO_MANY_PENDING", "Too many posts are waiting. Cancel one first.");
+    const { rows } = await db().query<{ pending: number; recent: number }>(
+      `SELECT
+         count(*) FILTER (WHERE status IN ('scheduled', 'processing'))::int AS pending,
+         count(*) FILTER (WHERE status = 'published' AND content_hash = $4
+                            AND published_at > now() - interval '24 hours')::int AS recent
+       FROM posts WHERE workspace_id = $1 AND platform = $2 AND author_id = $3`,
+      [input.workspaceId, platform, connection.account_id, hash],
+    );
+    if (rows[0]!.recent > 0) {
+      throw new AppError(409, "DUPLICATE_POST", `You published this exact text to ${label} in the last 24 hours.`);
+    }
+    if (rows[0]!.pending >= MAX_PENDING_PER_WORKSPACE) {
+      throw new AppError(429, "TOO_MANY_PENDING", `Too many ${label} posts are waiting. Cancel one first.`);
+    }
+    targets.push({ platform, connection });
   }
 
   try {
-    const post = await transaction(async (client) => {
-      const { rows } = await client.query<PostRow>(
-        `INSERT INTO posts (workspace_id, provider, author_sub, content, content_hash, scheduled_at,
-                            next_attempt_at, max_attempts, idempotency_key, simulate_scenario)
-         VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9) RETURNING *`,
-        [
-          input.workspaceId,
-          connection.provider,
-          connection.member_sub,
-          content,
-          hash,
-          input.scheduledAt,
-          config.retry.maxAttempts,
-          input.idempotencyKey,
-          connection.provider === "simulator" ? (input.scenario ?? "success") : null,
-        ],
-      );
-      const created = rows[0]!;
-      await addEvent(client, created.id, "scheduled", "info", "Post scheduled", {
-        scheduledAt: input.scheduledAt.toISOString(),
-      });
+    const posts = await transaction(async (client) => {
+      const created: PostRow[] = [];
+      for (const { platform, connection } of targets) {
+        const { rows } = await client.query<PostRow>(
+          `INSERT INTO posts (workspace_id, platform, mode, author_id, content, content_hash, scheduled_at,
+                              next_attempt_at, max_attempts, idempotency_key, simulate_scenario)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10) RETURNING *`,
+          [
+            input.workspaceId,
+            platform,
+            connection.mode,
+            connection.account_id,
+            content,
+            hash,
+            input.scheduledAt,
+            config.retry.maxAttempts,
+            keyFor(platform),
+            connection.mode === "demo" ? (input.scenario ?? "success") : null,
+          ],
+        );
+        const post = rows[0]!;
+        await addEvent(client, post.id, "scheduled", "info", "Post scheduled", {
+          scheduledAt: input.scheduledAt.toISOString(),
+        });
+        created.push(post);
+      }
       return created;
     });
-    log.info("post.scheduled", { postId: post.id, scheduledAt: input.scheduledAt.toISOString() });
-    return { post, replayed: false };
+    for (const post of posts) {
+      log.info("post.scheduled", { postId: post.id, platform: post.platform, scheduledAt: input.scheduledAt.toISOString() });
+    }
+    return { posts, replayed: false };
   } catch (error) {
-    if ((error as { code?: string }).code !== "23505") throw error;
+    const pg = error as { code?: string; detail?: string };
+    if (pg.code !== "23505") throw error;
     // A concurrent copy of this same request may have won the race.
-    const existing = await findByIdempotencyKey(input.workspaceId, input.idempotencyKey);
-    if (existing) return { post: existing, replayed: true };
-    throw new AppError(409, "DUPLICATE_POST", "This exact text is already queued or awaiting your review.");
+    const existing = await findByKeys(input.workspaceId, platforms.map(keyFor));
+    if (existing.length === platforms.length) return { posts: existing, replayed: true };
+    const clash = pg.detail?.match(/=\((linkedin|facebook),/)?.[1] as Platform | undefined;
+    throw new AppError(
+      409,
+      "DUPLICATE_POST",
+      `This exact text is already queued${clash ? ` for ${PLATFORM_LABEL[clash]}` : ""} or awaiting your review.`,
+    );
   }
 }
 
@@ -170,10 +196,10 @@ export async function retryPost(workspaceId: string, postId: string, confirmedNo
   const post = rows[0];
   if (!post || post.status !== "failed") throw new AppError(409, "NOT_RETRYABLE", "Only failed posts can be retried.");
   if (post.outcome_unknown && !confirmedNotPosted) {
-    throw new AppError(409, "CONFIRMATION_REQUIRED", "Check LinkedIn first, then confirm the post is not there.");
+    throw new AppError(409, "CONFIRMATION_REQUIRED", "Check the platform first, then confirm the post is not there.");
   }
-  const connection = await requireUsableConnection(workspaceId, new Date());
-  if (connection.member_sub !== post.author_sub) {
+  const connection = await requireUsableConnection(workspaceId, post.platform, new Date());
+  if (connection.account_id !== post.author_id || connection.mode !== post.mode) {
     throw new AppError(409, "ACCOUNT_CHANGED", "This post was written for a different account.");
   }
 
@@ -196,7 +222,7 @@ export async function retryPost(workspaceId: string, postId: string, confirmedNo
   log.info("post.manual_retry", { postId });
 }
 
-/** The user checked LinkedIn and found the post: close it without re-sending. */
+/** The user checked the platform and found the post: close it without re-sending. */
 export async function markPublished(workspaceId: string, postId: string) {
   await transaction(async (client) => {
     const { rowCount } = await client.query(
@@ -206,7 +232,7 @@ export async function markPublished(workspaceId: string, postId: string) {
       [postId, workspaceId],
     );
     if (!rowCount) throw new AppError(409, "NOT_PENDING_REVIEW", "This post is not awaiting review.");
-    await addEvent(client, postId, "confirmed_published", "success", "You confirmed it is live on LinkedIn");
+    await addEvent(client, postId, "confirmed_published", "success", "You confirmed it is live");
   });
 }
 
@@ -214,7 +240,7 @@ export type PostEvent = { type: string; level: EventLevel; message: string; crea
 
 export async function listPosts(workspaceId: string) {
   const { rows: posts } = await db().query<PostRow>(
-    "SELECT * FROM posts WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 30",
+    "SELECT * FROM posts WHERE workspace_id = $1 ORDER BY created_at DESC, platform LIMIT 30",
     [workspaceId],
   );
   const { rows: events } = await db().query<PostEvent & { post_id: string }>(
@@ -227,3 +253,5 @@ export async function listPosts(workspaceId: string) {
   }
   return posts.map((post) => ({ post, events: byPost.get(post.id) ?? [] }));
 }
+
+export { isExpired };

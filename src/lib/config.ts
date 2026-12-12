@@ -1,3 +1,5 @@
+import type { Platform } from "./platforms/types";
+
 /** Environment configuration, read lazily so builds work without secrets. */
 
 function required(name: string): string {
@@ -12,6 +14,11 @@ function positive(name: string, fallback: number): number {
   const value = Number(process.env[name]);
   return Number.isFinite(value) && value > 0 ? value : fallback;
 }
+
+const APP_VARS = {
+  linkedin: { id: "LINKEDIN_CLIENT_ID", secret: "LINKEDIN_CLIENT_SECRET" },
+  facebook: { id: "FACEBOOK_APP_ID", secret: "FACEBOOK_APP_SECRET" },
+} as const;
 
 export const config = {
   get databaseUrl() {
@@ -30,17 +37,20 @@ export const config = {
   get appUrl() {
     return (process.env.APP_URL || "http://localhost:3000").replace(/\/$/, "");
   },
-  get redirectUri() {
-    return `${this.appUrl}/api/oauth/linkedin/callback`;
+  redirectUri(platform: Platform) {
+    return `${this.appUrl}/api/oauth/${platform}/callback`;
   },
-  get linkedinClientId() {
-    return process.env.LINKEDIN_CLIENT_ID || null;
-  },
-  get linkedinClientSecret() {
-    return process.env.LINKEDIN_CLIENT_SECRET || null;
+  /** The developer-app credentials configured on the server, if any. */
+  platformApp(platform: Platform): { clientId: string; clientSecret: string } | null {
+    const clientId = process.env[APP_VARS[platform].id];
+    const clientSecret = process.env[APP_VARS[platform].secret];
+    return clientId && clientSecret ? { clientId, clientSecret } : null;
   },
   get linkedinApiVersion() {
     return process.env.LINKEDIN_API_VERSION || "202611";
+  },
+  get facebookApiVersion() {
+    return process.env.FACEBOOK_API_VERSION || "v27.0";
   },
   get simulatorEnabled() {
     return process.env.ENABLE_SIMULATOR !== "false";

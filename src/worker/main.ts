@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { loadEnvFiles } from "@/lib/env-file";
 import { closeDb, migrate } from "@/lib/db";
-import { publishToLinkedIn } from "@/lib/linkedin/client";
-import { publishToSimulator } from "@/lib/linkedin/simulator";
+import { publishToDemo } from "@/lib/platforms/demo";
+import { publishToFacebook } from "@/lib/platforms/facebook";
+import { publishToLinkedIn } from "@/lib/platforms/linkedin";
 import { log } from "@/lib/log";
 import { heartbeat, runDuePosts } from "./engine";
 
@@ -15,7 +16,7 @@ async function main() {
   await migrate();
 
   const workerId = `${hostname()}-${randomUUID().slice(0, 8)}`;
-  const publishers = { linkedin: publishToLinkedIn, simulator: publishToSimulator };
+  const publishers = { linkedin: publishToLinkedIn, facebook: publishToFacebook, demo: publishToDemo };
   let stopping = false;
   let wake = () => {};
 

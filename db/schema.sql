@@ -6,39 +6,53 @@ CREATE TABLE IF NOT EXISTS workspaces (
   created_at  timestamptz NOT NULL DEFAULT now()
 );
 
--- Short-lived OAuth "state". Holds a user-supplied client secret (encrypted)
+-- Short-lived OAuth "state". Holds a user-supplied app secret (encrypted)
 -- only for the seconds between redirect and callback, then the row is deleted.
 CREATE TABLE IF NOT EXISTS oauth_states (
   state_hash        text        PRIMARY KEY,
   workspace_id      uuid        NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  platform          text        NOT NULL CHECK (platform IN ('linkedin', 'facebook')),
   client_id         text        NOT NULL,
   client_secret_enc text,
   expires_at        timestamptz NOT NULL
 );
 
+-- Facebook only: the Pages a person manages, kept (encrypted) while they pick one.
+CREATE TABLE IF NOT EXISTS pending_choices (
+  workspace_id uuid        NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  platform     text        NOT NULL CHECK (platform IN ('facebook')),
+  payload_enc  text        NOT NULL,
+  expires_at   timestamptz NOT NULL,
+  PRIMARY KEY (workspace_id, platform)
+);
+
+-- One connected account per platform per workspace.
 CREATE TABLE IF NOT EXISTS connections (
-  workspace_id      uuid        PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
-  provider          text        NOT NULL CHECK (provider IN ('linkedin', 'simulator')),
-  member_sub        text        NOT NULL,
+  workspace_id      uuid        NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  platform          text        NOT NULL CHECK (platform IN ('linkedin', 'facebook')),
+  mode              text        NOT NULL CHECK (mode IN ('live', 'demo')),
+  account_id        text        NOT NULL,   -- LinkedIn member id, or Facebook Page id
   display_name      text        NOT NULL,
   avatar_url        text,
   access_token_enc  text        NOT NULL,   -- AES-256-GCM, never plaintext
   scopes            text        NOT NULL DEFAULT '',
-  token_expires_at  timestamptz NOT NULL,
-  updated_at        timestamptz NOT NULL DEFAULT now()
+  token_expires_at  timestamptz,            -- NULL = does not expire (Facebook Page tokens)
+  updated_at        timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (workspace_id, platform)
 );
 
--- Lets a returning member find their workspace again after losing the cookie.
-CREATE UNIQUE INDEX IF NOT EXISTS connections_one_per_member
-  ON connections (member_sub) WHERE provider = 'linkedin';
+-- A real account belongs to one workspace at a time.
+CREATE UNIQUE INDEX IF NOT EXISTS connections_one_per_account
+  ON connections (platform, account_id) WHERE mode = 'live';
 
 CREATE TABLE IF NOT EXISTS posts (
   id                uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id      uuid        NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
 
-  -- The account the post was written for. Checked again at publish time.
-  provider          text        NOT NULL CHECK (provider IN ('linkedin', 'simulator')),
-  author_sub        text        NOT NULL,
+  -- Where the post goes. Checked again at publish time.
+  platform          text        NOT NULL CHECK (platform IN ('linkedin', 'facebook')),
+  mode              text        NOT NULL CHECK (mode IN ('live', 'demo')),
+  author_id         text        NOT NULL,
 
   content           text        NOT NULL,
   content_hash      text        NOT NULL,
@@ -58,7 +72,7 @@ CREATE TABLE IF NOT EXISTS posts (
   send_started_at   timestamptz,
   outcome_unknown   boolean     NOT NULL DEFAULT false,
 
-  linkedin_post_urn text,
+  remote_post_id    text,                   -- LinkedIn urn or Facebook post id
   published_at      timestamptz,
   last_error_code   text,
   last_error_message text,
@@ -71,10 +85,10 @@ CREATE TABLE IF NOT EXISTS posts (
   UNIQUE (workspace_id, idempotency_key)
 );
 
--- The same text cannot be queued twice for one author while it is pending, or
+-- The same text cannot be queued twice for one account while it is pending, or
 -- while we do not know whether an earlier copy went out.
 CREATE UNIQUE INDEX IF NOT EXISTS posts_no_duplicate_pending
-  ON posts (author_sub, content_hash)
+  ON posts (platform, author_id, content_hash)
   WHERE status IN ('scheduled', 'processing') OR outcome_unknown;
 
 CREATE INDEX IF NOT EXISTS posts_due ON posts (next_attempt_at) WHERE status = 'scheduled';

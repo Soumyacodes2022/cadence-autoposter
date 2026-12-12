@@ -1,17 +1,19 @@
 import { randomInt } from "node:crypto";
-import { classifyNetworkError, classifyResponse } from "./classify";
-import type { Publisher } from "./types";
+import { classifyResponse } from "./linkedin-classify";
+import { classifyNetworkError } from "./shared";
+import { PLATFORM_LABEL, type Publisher } from "./types";
 
 /**
- * Stand-in for LinkedIn so reviewers can watch every failure path without a
- * developer app. Responses go through the same classifier as real ones.
+ * Stand-in for LinkedIn and Facebook so anyone can watch every failure path
+ * without a developer app. Responses go through the same classifier as real ones.
  */
-export const publishToSimulator: Publisher = async ({ scenario, attempt }) => {
+export const publishToDemo: Publisher = async ({ platform, scenario, attempt }) => {
   await new Promise((resolve) => setTimeout(resolve, 900));
 
+  const service = PLATFORM_LABEL[platform];
   const respond = (status: number, headers: Record<string, string> = {}, message = "") =>
-    classifyResponse(status, new Headers(headers), JSON.stringify({ message }), attempt);
-  const created = () => respond(201, { "x-restli-id": `urn:li:share:sim${randomInt(1e12, 1e13 - 1)}` });
+    classifyResponse(status, new Headers(headers), JSON.stringify({ message }), attempt, service);
+  const created = () => respond(201, { "x-restli-id": `urn:demo:${platform}:${randomInt(1e12, 1e13 - 1)}` });
 
   switch (scenario) {
     case "flaky": // Fails twice, then succeeds.
@@ -23,7 +25,7 @@ export const publishToSimulator: Publisher = async ({ scenario, attempt }) => {
     case "rejected":
       return respond(422, {}, "Content rejected by policy");
     case "timeout": // The dangerous case: sent, never answered.
-      return classifyNetworkError(Object.assign(new Error("timed out"), { name: "TimeoutError" }));
+      return classifyNetworkError(Object.assign(new Error("timed out"), { name: "TimeoutError" }), service);
     default:
       return created();
   }

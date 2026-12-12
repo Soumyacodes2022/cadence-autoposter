@@ -1,156 +1,169 @@
 # Cadence
 
-Schedule a LinkedIn post. It publishes on time, retries temporary failures with increasing delays, and is never knowingly sent twice.
+Write a post once, schedule it, and Cadence publishes it to **LinkedIn** and **Facebook** at the right time. If a service has a hiccup, it waits and tries again. It never posts the same thing twice.
 
-![Queue with a retried, a held and a scheduled post](docs/screenshots/queue.png)
+![Welcome screen](docs/screenshots/welcome.png)
+
+## What it does
+
+- **Connect your accounts** with the official sign-in screens of LinkedIn and Facebook, like any other connector.
+- **Schedule a post** for a date and time, to one platform or both.
+- **Watch it happen.** Each post moves through *Scheduled → Sending → Published* (or *Failed*), live on the page.
+- **Handles trouble for you.** Temporary errors are retried with longer and longer waits. Real errors stop and tell you why.
 
 ## Run it
 
-Needs Node 22.12 or newer. No Docker, database or LinkedIn app required.
+You need [Node.js](https://nodejs.org) 22 or newer. Nothing else: no Docker, no database to install.
 
 ```bash
 npm install
 npm run dev
 ```
 
-Open <http://localhost:3000> and click **Try the demo**. The command starts a local PostgreSQL (downloaded by npm), generates secrets into `.env.local`, applies the schema, and runs the web app and the worker.
+Open <http://localhost:3000>. The first start takes a few seconds while it sets up its own local database. Press `Ctrl+C` to stop.
 
-**Demo mode** swaps LinkedIn for a simulator that can fail on purpose. Nothing is posted anywhere. Pick a behaviour in the composer:
+**To look around without any accounts**, click **Try demo** on each connector. Demo accounts post nowhere. You can pick how they behave (fail twice, rate limit, outage…) to see the retries in action.
 
-| Behaviour | What you will see |
+## Connect your real accounts
+
+Both services are free for an ordinary person. You create a small "developer app" once, then paste two values into Cadence. Neither costs anything, and you do not need to be a company.
+
+| | LinkedIn | Facebook |
+| --- | --- | --- |
+| Posts to | Your own profile | A **Page** you manage |
+| What you need | A LinkedIn account and a free Company Page to attach the app to | A Facebook account and a Page (free to create) |
+| Where | [linkedin.com/developers/apps](https://www.linkedin.com/developers/apps) | [developers.facebook.com/apps](https://developers.facebook.com/apps) |
+
+Facebook does not let any app post to a personal timeline, only to Pages. That is Facebook's rule, not a limit of Cadence.
+
+### LinkedIn, step by step
+
+1. Open the link above and choose **Create app**. Give it a name and pick your Company Page.
+2. On the **Products** tab, request **Share on LinkedIn** and **Sign In with LinkedIn using OpenID Connect**. Both are self-serve.
+3. On the **Auth** tab, add this redirect URL: `http://localhost:3000/api/oauth/linkedin/callback`
+4. Copy the **Client ID** and **Primary Client Secret** from the same tab.
+
+### Facebook, step by step
+
+1. Open the link above, log in, and choose **Create app**. Meta may ask you to confirm your email or phone first.
+2. Add the permissions **pages_show_list**, **pages_manage_posts** and **pages_read_engagement**. Meta renames menus often. If you cannot find them, look under the app's *Use cases* and *Facebook Login* settings.
+3. Under **Facebook Login → Settings**, add this redirect URL: `http://localhost:3000/api/oauth/facebook/callback`
+4. Under **App settings → Basic**, copy the **App ID** and **App Secret**.
+5. Leave the app in **Development** mode. That is all you need to post to your own Page. Opening it to other people requires Meta's review.
+
+If either site refuses a `localhost` address, run a free tunnel such as Cloudflare Tunnel or ngrok, then set `APP_URL` to its `https` address and use that in the redirect URLs.
+
+### Give the values to Cadence
+
+Either paste them into the connector card on the page, or (better, so you only do it once) create a file called `.env.local` in this folder:
+
+```bash
+LINKEDIN_CLIENT_ID=your-client-id
+LINKEDIN_CLIENT_SECRET=your-client-secret
+FACEBOOK_APP_ID=your-app-id
+FACEBOOK_APP_SECRET=your-app-secret
+```
+
+Restart `npm run dev`, then click **Connect** on each card. `.env.local` is never committed to Git.
+
+> LinkedIn sign-ins last 60 days, after which you click Connect again. Facebook Page connections do not expire.
+
+### Branding
+
+To show the Liberating Solutions logo in the header, save it as `public/brand/logo.svg` (or `logo.png`) and refresh the page. Nothing else to change.
+
+## Settings (environment variables)
+
+Running locally needs **none** of these. `npm run dev` creates what it needs.
+
+| Setting | When you need it |
 | --- | --- |
-| Fails twice | Two 503s, delays of about 5s then 10s, then published |
-| Rate limited | A 429 with `Retry-After: 12`, honoured, then published |
-| Outage | Five attempts, then failed with a manual **Retry** |
-| Rejected | Failed at once, no retry |
-| No reply | Held for review, because the post may already be live |
+| `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET` | To connect a real LinkedIn account |
+| `FACEBOOK_APP_ID`, `FACEBOOK_APP_SECRET` | To connect a real Facebook Page |
+| `DATABASE_URL` | Deploying with your own PostgreSQL |
+| `TOKEN_ENCRYPTION_KEY` | Deploying. A random 32-byte key that locks stored tokens |
+| `SESSION_SECRET` | Deploying. Any long random text |
+| `APP_URL` | Deploying, or using a tunnel. The public address of the app |
 
-## Connect real LinkedIn
+Everything else (retry timing, API versions, hiding demo mode) is explained in [.env.example](.env.example).
 
-1. Create an app at <https://www.linkedin.com/developers/apps> (LinkedIn asks you to attach a Company Page).
-2. Under **Products**, add **Share on LinkedIn** and **Sign In with LinkedIn using OpenID Connect**.
-3. Under **Auth**, add the redirect URL `http://localhost:3000/api/oauth/linkedin/callback`.
-4. Either put the Client ID and Secret in `.env.local` as `LINKEDIN_CLIENT_ID` and `LINKEDIN_CLIENT_SECRET`, or paste them into the connect screen.
-5. Click **Continue with LinkedIn**.
-
-Posts go to your own profile and are public.
-
-## Requirements
-
-| Requirement | Where |
-| --- | --- |
-| LinkedIn OAuth | [oauth.ts](src/lib/oauth.ts), [client.ts](src/lib/linkedin/client.ts) |
-| Secure token storage | [crypto.ts](src/lib/crypto.ts), AES-256-GCM |
-| Database | PostgreSQL, [schema.sql](db/schema.sql) |
-| Scheduled background worker | [engine.ts](src/worker/engine.ts), [main.ts](src/worker/main.ts) |
-| Retries with increasing delay | [retry.ts](src/lib/retry.ts), [classify.ts](src/lib/linkedin/classify.ts) |
-| Duplicate-post protection | [below](#duplicate-post-protection) |
-| Error handling and logging | [classify.ts](src/lib/linkedin/classify.ts), [log.ts](src/lib/log.ts), `post_events` table |
-| Status: scheduled, processing, published, failed | `posts.status`, shown live in the UI |
-
-## Architecture
+## How it works
 
 ```mermaid
 flowchart LR
-  B[Browser] -->|HTTPS| W[Next.js web app<br/>UI + API]
-  W -->|OAuth 2.0 code flow| L[LinkedIn]
-  W -->|posts, encrypted tokens| D[(PostgreSQL)]
-  K[Worker process] -->|claim due posts<br/>FOR UPDATE SKIP LOCKED| D
-  K -->|POST /rest/posts| L
-  K -->|status, attempts, events| D
-  B -.->|polls /api/state| W
+  You[You, in the browser] --> Web[Web app]
+  Web -->|sign in| Services[LinkedIn and Facebook]
+  Web -->|saves posts and encrypted tokens| DB[(Database)]
+  Worker[Background worker] -->|checks every second for due posts| DB
+  Worker -->|publishes| Services
+  Worker -->|records what happened| DB
+  You -.->|sees live status| Web
 ```
 
-**The database is the queue.** A post and its schedule are one row, so there is no second system (Redis, a broker) that can drift out of sync with it. `SKIP LOCKED` lets several workers share the table safely.
+Two programs run together. The **web app** is what you see. The **worker** wakes up every second, looks in the database for posts that are due, and sends them. `npm run dev` starts both.
 
-### Life of a post
+### A post's journey
 
 ```mermaid
 stateDiagram-v2
-  [*] --> scheduled
-  scheduled --> processing: worker claims it when due
-  processing --> published: LinkedIn returns 201
-  processing --> scheduled: temporary error, wait and retry
-  processing --> failed: permanent error, attempts used up, or outcome unknown
-  failed --> scheduled: you retry
-  failed --> published: you confirm it is live
+  [*] --> Scheduled
+  Scheduled --> Sending: due time arrives
+  Sending --> Published: service confirms
+  Sending --> Scheduled: temporary error, wait, retry
+  Sending --> Failed: real error, or retries used up
+  Failed --> Scheduled: you press Retry
 ```
 
-## Duplicate-post protection
+## Keeping its promises
 
-LinkedIn's Posts API has no idempotency key, and an app with `w_member_social` cannot read posts back. So the app has to be careful on its own side.
+**Retries.** On a temporary problem (service busy, rate limit) Cadence waits 30 seconds, then 1 minute, 2, 4, and gives up after 5 tries. If the service says how long to wait, it waits at least that long.
 
-| Risk | Protection |
-| --- | --- |
-| Double click or resent request | Each draft carries an idempotency key, unique per workspace |
-| Same text queued twice | Unique index on author and content hash while pending; 24 hour check after publishing |
-| Two workers pick the same post | Atomic claim with `FOR UPDATE SKIP LOCKED` |
-| A stalled worker wakes up late | Every write checks its lease token; it cannot send once the lease expires |
-| Worker crashes before sending | `send_started_at` is empty, so the post is safely queued again |
-| Worker crashes, or the network drops, after sending | Marked failed with **outcome unknown**. A person checks LinkedIn first |
-| LinkedIn reports a duplicate on a retry | Treated as already published, and its post ID recorded |
+**No duplicates.** This is the part that matters most, and it works in layers:
 
-The one thing no client can do here is know whether an unanswered request succeeded. Cadence chooses to ask you rather than risk posting twice.
+- Pressing the button twice, or a flaky connection resending, creates one post.
+- The same text cannot be queued twice for the same account.
+- Only one worker can pick up a given post.
+- If Cadence sent a post but never heard back (connection dropped, computer crashed), it **does not guess and does not resend**. The post is held as *Failed* with a clear note, and you check the platform and press either **It is there** or **Send again**.
 
-The duplicate-rejection response is not documented by LinkedIn, so it is only a second safety net. Nothing above depends on it.
+**Errors.** Each failure is explained in plain words on the post itself, for example *"LinkedIn rejected the access token. Reconnect your account."*
 
-## Errors and retries
+**Logging.** Everything is written as one-line JSON in the terminal, with passwords and tokens hidden. Each post also keeps its own timeline, shown under **Activity**.
 
-| Response | Treated as | Action |
-| --- | --- | --- |
-| 201 | Success | Published |
-| 409, 429, 500, 503 | Temporary | Retry; `Retry-After` is the minimum wait |
-| DNS failure, connection refused, connect timeout | Temporary (nothing was sent) | Retry |
-| 400, 401, 403, 422 and other 4xx | Permanent | Failed, with the reason |
-| 408, 502, 504, timeout or reset after sending | Unknown | Failed, held for review |
-
-Delays are 30s, 60s, 120s, 240s (up to 20% jitter, capped at 15 minutes), five attempts in all. The simulator starts at 5s so you can watch.
+**Statuses.** `scheduled`, `processing` (shown as *Sending*), `published`, `failed`.
 
 ## Security
 
-- Access tokens are encrypted with AES-256-GCM. The workspace ID is authenticated with the ciphertext, so a value copied to another row will not decrypt.
-- Tokens never reach the browser. A client secret typed in the UI is kept, encrypted, only until the OAuth callback.
-- OAuth `state` is random, stored hashed, single use, expires in 10 minutes and is bound to the browser session.
-- Sessions use a signed, `HttpOnly`, `SameSite=Lax` cookie. Writes also check the `Origin` header. Each visitor sees only their own account and posts.
-- Logs are structured JSON with secret fields redacted.
-- Post text is escaped for LinkedIn's "little text format", so characters such as `( ) * _` cannot mangle a post.
+- Access tokens are encrypted before they are saved, and never sent to your browser.
+- Sign-in uses the platforms' official OAuth, with a one-time, expiring check value to stop forged callbacks.
+- Each visitor only ever sees their own accounts and posts.
 
-## Database schema
+## Database
 
-Full definition: [db/schema.sql](db/schema.sql).
+PostgreSQL. The full definition is in [db/schema.sql](db/schema.sql).
 
 | Table | Holds |
 | --- | --- |
-| `workspaces` | One per browser session |
-| `oauth_states` | Short-lived OAuth state |
-| `connections` | Connected account and encrypted token |
-| `posts` | Content, schedule, status, attempts, lease, result |
-| `post_events` | Append-only history of each post |
-| `worker_heartbeats` | Powers the "Worker live" indicator |
+| `workspaces` | One per browser |
+| `connections` | The connected LinkedIn / Facebook accounts, with encrypted tokens |
+| `posts` | Each post: text, time, status, attempts, result |
+| `post_events` | The timeline shown under each post |
+| `oauth_states`, `pending_choices` | Short-lived sign-in bookkeeping |
+| `worker_heartbeats` | Powers the "Worker live" light |
 
-## Tests
+## Check it works
 
 ```bash
 npm test
-npm run typecheck
 ```
 
-The tests start a throwaway PostgreSQL, so locking behaviour is real. They cover concurrent workers, crash recovery on both sides of the send, backoff, response classification, token encryption, the OAuth flow and the exact publish request. LinkedIn itself is stubbed.
+This runs 61 automated checks against a real temporary database: scheduling, retries, crash recovery, duplicate protection and both sign-in flows. The calls to LinkedIn and Facebook themselves are simulated in these tests.
 
-## Deploy
+## Put it online
 
-Any host that can run one container and PostgreSQL will do.
+Any host that can run one container and a PostgreSQL database will do. A [Dockerfile](Dockerfile), [docker-compose.yml](docker-compose.yml) and a [Render blueprint](render.yaml) are included. Set the deploy settings above, and add `<APP_URL>/api/oauth/linkedin/callback` and `<APP_URL>/api/oauth/facebook/callback` to your developer apps. Use a host that keeps the app running. A free plan that sleeps when idle will also pause the worker, so posts would go out late.
 
-- **Render:** create a Blueprint from [render.yaml](render.yaml), then set `APP_URL`.
-- **Docker:** set `TOKEN_ENCRYPTION_KEY` and `SESSION_SECRET`, then `docker compose up --build`.
-- **Anything else:** set the variables in [.env.example](.env.example), then `npm run build && npm start`.
+## Good to know
 
-Add `<APP_URL>/api/oauth/linkedin/callback` to your LinkedIn app. The worker is a long-running process, so use an always-on instance, not serverless functions or a sleeping free tier.
-
-## Limits and next steps
-
-- Text posts only. No images, links with previews or company pages.
-- LinkedIn access tokens last 60 days and refresh tokens are partner-only, so you reconnect when one expires. Scheduling past the expiry is refused.
-- `LINKEDIN_API_VERSION` must be moved forward about once a year as LinkedIn retires old versions.
-- The UI polls every 1.5 seconds. Server-sent events would suit more users.
-- The encryption key comes from the environment. A managed KMS would be the next step.
+- Text posts only for now. No images or links with previews.
+- LinkedIn posts are public. Facebook posts go to the chosen Page.
+- Built with Next.js, PostgreSQL and the same animation toolkit as the Growth Creator Platform.

@@ -1,6 +1,7 @@
 import { config } from "../config";
-import { classifyNetworkError, classifyResponse } from "./classify";
-import { escapeCommentary } from "./format";
+import { escapeCommentary } from "./linkedin-format";
+import { classifyResponse } from "./linkedin-classify";
+import { classifyNetworkError } from "./shared";
 import type { Publisher } from "./types";
 
 const AUTHORIZE_URL = "https://www.linkedin.com/oauth/v2/authorization";
@@ -8,22 +9,22 @@ const TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken";
 const USERINFO_URL = "https://api.linkedin.com/v2/userinfo";
 const POSTS_URL = "https://api.linkedin.com/rest/posts";
 
-export const SCOPES = ["openid", "profile", "w_member_social"];
+export const LINKEDIN_SCOPES = ["openid", "profile", "w_member_social"];
 export const PUBLISH_TIMEOUT_MS = 20_000;
 
-export function authorizationUrl(clientId: string, state: string): string {
+export function linkedinAuthorizationUrl(clientId: string, state: string): string {
   const url = new URL(AUTHORIZE_URL);
   url.search = new URLSearchParams({
     response_type: "code",
     client_id: clientId,
-    redirect_uri: config.redirectUri,
+    redirect_uri: config.redirectUri("linkedin"),
     state,
-    scope: SCOPES.join(" "),
+    scope: LINKEDIN_SCOPES.join(" "),
   }).toString();
   return url.toString();
 }
 
-export async function exchangeCode(code: string, clientId: string, clientSecret: string) {
+export async function linkedinExchangeCode(code: string, clientId: string, clientSecret: string) {
   const response = await fetch(TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -32,7 +33,7 @@ export async function exchangeCode(code: string, clientId: string, clientSecret:
       code,
       client_id: clientId,
       client_secret: clientSecret,
-      redirect_uri: config.redirectUri,
+      redirect_uri: config.redirectUri("linkedin"),
     }),
     signal: AbortSignal.timeout(15_000),
   });
@@ -41,7 +42,7 @@ export async function exchangeCode(code: string, clientId: string, clientSecret:
   return { accessToken: data.access_token, expiresIn: data.expires_in, scope: data.scope ?? "" };
 }
 
-export async function fetchProfile(accessToken: string) {
+export async function linkedinProfile(accessToken: string) {
   const response = await fetch(USERINFO_URL, {
     headers: { Authorization: `Bearer ${accessToken}` },
     signal: AbortSignal.timeout(15_000),
@@ -51,7 +52,7 @@ export async function fetchProfile(accessToken: string) {
   return { sub: data.sub, name: data.name ?? "LinkedIn member", picture: data.picture ?? null };
 }
 
-export const publishToLinkedIn: Publisher = async ({ accessToken, authorSub, content, attempt }) => {
+export const publishToLinkedIn: Publisher = async ({ accessToken, accountId, content, attempt }) => {
   try {
     const response = await fetch(POSTS_URL, {
       method: "POST",
@@ -62,7 +63,7 @@ export const publishToLinkedIn: Publisher = async ({ accessToken, authorSub, con
         "X-Restli-Protocol-Version": "2.0.0",
       },
       body: JSON.stringify({
-        author: `urn:li:person:${authorSub}`,
+        author: `urn:li:person:${accountId}`,
         commentary: escapeCommentary(content),
         visibility: "PUBLIC",
         distribution: { feedDistribution: "MAIN_FEED", targetEntities: [], thirdPartyDistributionChannels: [] },
@@ -77,6 +78,6 @@ export const publishToLinkedIn: Publisher = async ({ accessToken, authorSub, con
     const body = await response.text().catch(() => "");
     return classifyResponse(response.status, response.headers, body, attempt);
   } catch (error) {
-    return classifyNetworkError(error);
+    return classifyNetworkError(error, "LinkedIn");
   }
 };

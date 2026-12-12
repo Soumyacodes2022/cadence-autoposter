@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { decrypt, encrypt, sign, unsign } from "@/lib/crypto";
-import { classifyNetworkError, classifyResponse, parseRetryAfter } from "@/lib/linkedin/classify";
-import { escapeCommentary } from "@/lib/linkedin/format";
+import { classifyFacebookResponse } from "@/lib/platforms/facebook-classify";
+import { classifyResponse } from "@/lib/platforms/linkedin-classify";
+import { escapeCommentary } from "@/lib/platforms/linkedin-format";
+import { classifyNetworkError, parseRetryAfter } from "@/lib/platforms/shared";
 import { redact } from "@/lib/log";
 import { contentHash } from "@/lib/posts";
 import { retryDelaySeconds } from "@/lib/retry";
@@ -104,5 +106,43 @@ describe("post text", () => {
   it("ignores whitespace when comparing content", () => {
     expect(contentHash("hello  world\n")).toBe(contentHash("hello world"));
     expect(contentHash("hello world!")).not.toBe(contentHash("hello world"));
+  });
+});
+
+describe("classifying Facebook's answers", () => {
+  const classify = (status: number, error?: object, attempt = 1) =>
+    classifyFacebookResponse(status, JSON.stringify(error ? { error } : { id: "123_456" }), attempt);
+
+  it("reads the post id", () => {
+    expect(classify(200)).toEqual({ kind: "published", urn: "123_456" });
+  });
+
+  it.each([1, 2])("retries temporary error %i", (code) => {
+    expect(classify(500, { code, message: "x" }).kind).toBe("retryable");
+  });
+
+  it.each([4, 17, 32, 613, 80001])("retries throttling code %i", (code) => {
+    expect(classify(400, { code, message: "x" }).kind).toBe("retryable");
+  });
+
+  it("stops on a rejected token or missing permission", () => {
+    expect(classify(400, { code: 190, message: "x" })).toMatchObject({ kind: "permanent", code: "TOKEN_REJECTED" });
+    expect(classify(403, { code: 200, message: "x" })).toMatchObject({ kind: "permanent", code: "FORBIDDEN" });
+  });
+
+  it("treats a duplicate rejection on a retry as proof it is live", () => {
+    expect(classify(400, { code: 506, message: "Duplicate status message" }, 2)).toMatchObject({
+      kind: "published",
+      reconciled: true,
+    });
+    expect(classify(400, { code: 506, message: "Duplicate status message" }, 1)).toMatchObject({
+      kind: "permanent",
+      code: "DUPLICATE_CONTENT",
+    });
+  });
+
+  it("does not guess when Facebook gives no verdict", () => {
+    expect(classifyFacebookResponse(502, "<html>Bad gateway</html>", 1).kind).toBe("unknown");
+    expect(classifyFacebookResponse(404, "{}", 1).kind).toBe("permanent");
   });
 });

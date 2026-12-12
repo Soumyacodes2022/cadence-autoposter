@@ -26,6 +26,8 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET, see .env.example}
       LINKEDIN_CLIENT_ID: ${LINKEDIN_CLIENT_ID:-}
       LINKEDIN_CLIENT_SECRET: ${LINKEDIN_CLIENT_SECRET:-}
+      FACEBOOK_APP_ID: ${FACEBOOK_APP_ID:-}
+      FACEBOOK_APP_SECRET: ${FACEBOOK_APP_SECRET:-}
     restart: unless-stopped
 
 volumes:

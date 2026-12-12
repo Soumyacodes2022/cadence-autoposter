@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createWorkspace, deleteConnection, saveConnection } from "@/lib/connections";
 import { closeDb, db, migrate } from "@/lib/db";
-import type { PublishResult, Publisher } from "@/lib/linkedin/types";
-import { createPost, deletePost, markPublished, retryPost, type PostRow } from "@/lib/posts";
+import type { PublishResult, Publisher } from "@/lib/platforms/types";
+import { createPosts, deletePost, markPublished, retryPost, type PostRow } from "@/lib/posts";
 import { claimNextPost, processPost, runDuePosts, type Publishers } from "@/worker/engine";
 
 beforeAll(migrate);
@@ -23,15 +23,16 @@ function fake(...results: PublishResult[]) {
     await new Promise((resolve) => setTimeout(resolve, 20));
     return results[Math.min(calls.length, results.length) - 1]!;
   };
-  return { calls, publishers: { linkedin: publish, simulator: publish } as Publishers };
+  return { calls, publishers: { linkedin: publish, facebook: publish, demo: publish } as Publishers };
 }
 
 async function connectedWorkspace() {
   const workspaceId = await createWorkspace();
   await saveConnection({
     workspaceId,
-    provider: "linkedin",
-    memberSub: `member-${workspaceId}`,
+    platform: "linkedin",
+    mode: "live",
+    accountId: `member-${workspaceId}`,
     displayName: "Test",
     avatarUrl: null,
     accessToken: "token",
@@ -41,8 +42,16 @@ async function connectedWorkspace() {
   return workspaceId;
 }
 
-const schedule = (workspaceId: string, content = "Hello", idempotencyKey: string = randomUUID()) =>
-  createPost({ workspaceId, content, scheduledAt: new Date(Date.now() - 1000), idempotencyKey });
+const schedule = async (workspaceId: string, content = "Hello", idempotencyKey: string = randomUUID()) => {
+  const { posts } = await createPosts({
+    workspaceId,
+    platforms: ["linkedin"],
+    content,
+    scheduledAt: new Date(Date.now() - 1000),
+    idempotencyKey,
+  });
+  return { post: posts[0]! };
+};
 
 async function load(id: string) {
   const { rows } = await db().query<PostRow>("SELECT * FROM posts WHERE id = $1", [id]);
@@ -65,7 +74,7 @@ describe("publishing", () => {
     expect(calls).toHaveLength(1);
     expect(await load(post.id)).toMatchObject({
       status: "published",
-      linkedin_post_urn: "urn:li:share:1",
+      remote_post_id: "urn:li:share:1",
       attempt_count: 1,
       lock_token: null,
     });
@@ -73,8 +82,9 @@ describe("publishing", () => {
 
   it("leaves future posts alone", async () => {
     const workspaceId = await connectedWorkspace();
-    await createPost({
+    await createPosts({
       workspaceId,
+      platforms: ["linkedin"],
       content: "Later",
       scheduledAt: new Date(Date.now() + 3_600_000),
       idempotencyKey: randomUUID(),
@@ -146,7 +156,7 @@ describe("retries", () => {
   it("fails cleanly when the account was disconnected", async () => {
     const workspaceId = await connectedWorkspace();
     const { post } = await schedule(workspaceId);
-    await deleteConnection(workspaceId);
+    await deleteConnection(workspaceId, "linkedin");
     const { calls, publishers } = fake(published);
     await runDuePosts(publishers);
     expect(calls).toHaveLength(0);
