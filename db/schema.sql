@@ -112,3 +112,18 @@ CREATE TABLE IF NOT EXISTS worker_heartbeats (
   worker_id     text        PRIMARY KEY,
   last_seen_at  timestamptz NOT NULL DEFAULT now()
 );
+
+-- Latest engagement numbers read back from a platform for a published post.
+CREATE TABLE IF NOT EXISTS post_metrics (
+  post_id           uuid        PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+  reactions         int         NOT NULL DEFAULT 0,
+  comments          int         NOT NULL DEFAULT 0,
+  shares            int         NOT NULL DEFAULT 0,
+  recent_comments   jsonb       NOT NULL DEFAULT '[]'::jsonb,
+  comments_visible  boolean     NOT NULL DEFAULT true,   -- false when only counts could be read
+  note              text,                                -- why the last refresh failed, if it did
+  fetched_at        timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE post_metrics ADD COLUMN IF NOT EXISTS comments_known boolean NOT NULL DEFAULT true;
+ALTER TABLE post_metrics ADD COLUMN IF NOT EXISTS reactions_known boolean NOT NULL DEFAULT true;

@@ -1,3 +1,4 @@
+import type { EngagementView } from "./engagement";
 import type { EventLevel, PostStatus } from "./posts";
 import type { Mode, Platform, Scenario } from "./platforms/types";
 
@@ -41,5 +42,7 @@ export type PostView = {
   remoteId: string | null;
   error: string | null;
   scenario: Scenario | null;
+  /** Likes, comments and shares. null until the post is published. */
+  engagement: EngagementView | null;
   events: { type: string; level: EventLevel; message: string; at: string }[];
 };

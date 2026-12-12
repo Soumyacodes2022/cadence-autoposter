@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { decrypt, encrypt, sign, unsign } from "@/lib/crypto";
+import { demoEngagement } from "@/lib/engagement";
+import { parseFacebookEngagement } from "@/lib/platforms/facebook";
 import { classifyFacebookResponse } from "@/lib/platforms/facebook-classify";
 import { classifyResponse } from "@/lib/platforms/linkedin-classify";
 import { escapeCommentary } from "@/lib/platforms/linkedin-format";
@@ -144,5 +146,57 @@ describe("classifying Facebook's answers", () => {
   it("does not guess when Facebook gives no verdict", () => {
     expect(classifyFacebookResponse(502, "<html>Bad gateway</html>", 1).kind).toBe("unknown");
     expect(classifyFacebookResponse(404, "{}", 1).kind).toBe("permanent");
+  });
+});
+
+describe("engagement numbers", () => {
+  const node = {
+    shares: { count: 2 },
+    reactions: { summary: { total_count: 9 } },
+    comments: {
+      summary: { total_count: 3 },
+      data: [
+        { message: "Nice one", created_time: "2026-12-12T10:00:00+0000", from: { name: "Ada" } },
+        { created_time: "2026-12-12T10:01:00+0000" }, // no text: skipped
+        { message: "No author shown" },
+      ],
+    },
+  };
+
+  it("reads counts and comments from a Facebook post", () => {
+    expect(parseFacebookEngagement(node, "full")).toEqual({
+      reactions: 9,
+      comments: 3,
+      shares: 2,
+      commentsVisible: true,
+      commentsKnown: true,
+      reactionsKnown: true,
+      recent: [
+        { author: "Ada", text: "Nice one", at: "2026-12-12T10:00:00+0000" },
+        { author: null, text: "No author shown", at: null },
+      ],
+    });
+  });
+
+  it("treats missing fields as zero", () => {
+    expect(parseFacebookEngagement({}, "shares")).toMatchObject({
+      reactions: 0,
+      comments: 0,
+      shares: 0,
+      recent: [],
+      reactionsKnown: false,
+      commentsKnown: false,
+    });
+  });
+
+  it("makes demo numbers repeatable, growing, then steady", () => {
+    const published_at = new Date("2026-12-12T10:00:00Z");
+    const at = (minutes: number) => demoEngagement({ id: "post-1", published_at }, new Date(published_at.getTime() + minutes * 60_000));
+    expect(at(10)).toEqual(at(10));
+    expect(at(0).reactions).toBe(0);
+    expect(at(2).reactions).toBeLessThan(at(10).reactions);
+    expect(at(10).reactions).toBeLessThanOrEqual(at(120).reactions);
+    expect(at(120).comments).toBe(at(120).recent.length);
+    expect(at(120).source).toBe("demo");
   });
 });

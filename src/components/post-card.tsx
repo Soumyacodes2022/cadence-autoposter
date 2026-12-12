@@ -8,6 +8,7 @@ import { PLATFORM_LABEL } from "@/lib/platforms/types";
 import type { PostView } from "@/lib/view";
 import { PlatformMark } from "./brand";
 import { api, formatClock, formatCountdown, formatWhen } from "./client";
+import { EngagementPanel } from "./engagement";
 import { EASE } from "./motion";
 import { Button, ConfirmButton } from "./ui";
 
@@ -83,6 +84,7 @@ export function PostCard({
 
       <Rail post={post} />
       {retrying && <RetryBar post={post} now={now} target={target} />}
+      <EngagementPanel post={post} now={now} onChange={onChange} onError={onError} />
 
       <AnimatePresence initial={false}>
         {post.status === "failed" && post.error && (

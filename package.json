@@ -15,6 +15,7 @@
     "build": "next build",
     "start": "tsx scripts/start.ts",
     "start:web": "next start",
+    "pretest": "node -e \"require('fs').rmSync('node_modules/.vite',{recursive:true,force:true})\"",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

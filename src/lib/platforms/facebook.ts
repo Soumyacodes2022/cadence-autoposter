@@ -5,6 +5,12 @@ import type { Publisher } from "./types";
 
 /** Posting to a Page needs these. Personal timelines cannot be posted to by API. */
 export const FACEBOOK_SCOPES = ["pages_show_list", "pages_manage_posts", "pages_read_engagement"];
+/**
+ * Facebook only shares reactions and comments (other people's content) with apps that
+ * hold this permission. Requested only when switched on, because asking for a
+ * permission the app does not have breaks sign-in.
+ */
+export const FACEBOOK_ENGAGEMENT_SCOPE = "pages_read_user_content";
 export const PUBLISH_TIMEOUT_MS = 20_000;
 
 const graph = () => `https://graph.facebook.com/${config.facebookApiVersion}`;
@@ -17,7 +23,7 @@ export function facebookAuthorizationUrl(clientId: string, state: string): strin
     client_id: clientId,
     redirect_uri: config.redirectUri("facebook"),
     state,
-    scope: FACEBOOK_SCOPES.join(","),
+    scope: (config.facebookReadEngagement ? [...FACEBOOK_SCOPES, FACEBOOK_ENGAGEMENT_SCOPE] : FACEBOOK_SCOPES).join(","),
     response_type: "code",
   }).toString();
   return url.toString();
@@ -30,7 +36,9 @@ async function graphGet<T>(path: string, params: Record<string, string>): Promis
   const data = (await response.json().catch(() => null)) as (T & { error?: { message?: string } }) | null;
   if (!response.ok || !data || data.error) {
     // Only Facebook's own message is kept; the request URL (with secrets) never is.
-    throw new Error(`Facebook: ${data?.error?.message ?? `HTTP ${response.status}`}`);
+    throw Object.assign(new Error(`Facebook: ${data?.error?.message ?? `HTTP ${response.status}`}`), {
+      fbCode: (data as { error?: { code?: number } } | null)?.error?.code,
+    });
   }
   return data;
 }
@@ -96,3 +104,98 @@ export const publishToFacebook: Publisher = async ({ accessToken, accountId, con
     return classifyNetworkError(error, "Facebook");
   }
 };
+
+export type EngagementComment = { author: string | null; text: string; at: string | null };
+export type FacebookEngagement = {
+  reactions: number;
+  comments: number;
+  shares: number;
+  recent: EngagementComment[];
+  /** Facebook shared the reaction count */
+  reactionsKnown: boolean;
+  /** Facebook shared the comment count */
+  commentsKnown: boolean;
+  /** Facebook shared the comments themselves, not only their number */
+  commentsVisible: boolean;
+};
+
+/** A problem reading numbers back; the message is safe to show. */
+export class EngagementError extends Error {}
+
+type PostNode = {
+  shares?: { count?: number };
+  reactions?: { summary?: { total_count?: number } };
+  comments?: {
+    summary?: { total_count?: number };
+    data?: { message?: string; created_time?: string; from?: { name?: string } }[];
+  };
+};
+
+/**
+ * How much Facebook was willing to show:
+ * full (counts and comments), counts (numbers only), or shares (just the share count).
+ */
+export type Detail = "full" | "counts" | "shares";
+
+export function parseFacebookEngagement(node: PostNode, detail: Detail): FacebookEngagement {
+  return {
+    reactions: node.reactions?.summary?.total_count ?? 0,
+    comments: node.comments?.summary?.total_count ?? 0,
+    shares: node.shares?.count ?? 0,
+    reactionsKnown: detail !== "shares",
+    commentsKnown: detail !== "shares",
+    commentsVisible: detail === "full",
+    recent: (node.comments?.data ?? [])
+      .filter((comment) => comment.message)
+      .map((comment) => ({
+        author: comment.from?.name ?? null,
+        text: comment.message!.slice(0, 500),
+        at: comment.created_time ?? null,
+      })),
+  };
+}
+
+const REACTIONS = "shares,reactions.summary(total_count).limit(0)";
+const FIELDS: Record<Detail, string> = {
+  full: `${REACTIONS},comments.order(reverse_chronological).limit(10).summary(total_count){id,message,created_time,from{name}}`,
+  counts: `${REACTIONS},comments.summary(total_count).limit(0)`,
+  shares: "shares",
+};
+
+const BUSY = (code?: number) =>
+  code !== undefined && ([1, 2, 4, 17, 32, 341, 613].includes(code) || (code >= 80001 && code <= 80014));
+/** Facebook is refusing to share other people's content (reactions, comments) with this app. */
+const CONTENT_BLOCKED = (code?: number) => code !== undefined && (code === 10 || code === 283 || (code >= 200 && code <= 299));
+
+/**
+ * Reads reactions, comments and shares for a Page post with its Page token.
+ * Asks for as much as it can and steps down to what Facebook allows.
+ */
+export async function facebookEngagement(postId: string, token: string): Promise<FacebookEngagement> {
+  const read = (detail: Detail) =>
+    graphGet<PostNode>(`/${encodeURIComponent(postId)}`, { fields: FIELDS[detail], access_token: token }).then((node) =>
+      parseFacebookEngagement(node, detail),
+    );
+
+  let lastError: unknown;
+  for (const detail of ["full", "counts", "shares"] as const) {
+    try {
+      return await read(detail);
+    } catch (error) {
+      const code = (error as { fbCode?: number }).fbCode;
+      if (code === 190) throw new EngagementError("Facebook rejected the access token. Reconnect your Page.");
+      if (BUSY(code)) throw new EngagementError("Facebook is busy right now. Cadence will try again shortly.");
+      lastError = error;
+      // Reactions and comments are blocked together, so a smaller version of the same ask would fail too.
+      if (detail === "full" && CONTENT_BLOCKED(code)) {
+        try {
+          return await read("shares");
+        } catch (second) {
+          lastError = second;
+          break;
+        }
+      }
+    }
+  }
+  throw new EngagementError((lastError as Error).message.slice(0, 200));
+}

@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createWorkspace, getConnection, readAccessToken, saveConnection } from "@/lib/connections";
 import { closeDb, db, migrate } from "@/lib/db";
+import { engagementFor, refreshPostEngagement } from "@/lib/engagement";
 import { beginOAuth, choosePage, completeOAuth, pendingPageChoice } from "@/lib/oauth";
 import { publishToFacebook } from "@/lib/platforms/facebook";
 import { publishToLinkedIn } from "@/lib/platforms/linkedin";
@@ -122,6 +123,16 @@ describe("LinkedIn OAuth", () => {
 });
 
 describe("Facebook OAuth", () => {
+  it("asks for permission to read reactions and comments only when switched on", async () => {
+    process.env.FACEBOOK_READ_ENGAGEMENT = "true";
+    try {
+      const url = new URL(await beginOAuth(await createWorkspace(), "facebook", credentials));
+      expect(url.searchParams.get("scope")).toContain("pages_read_user_content");
+    } finally {
+      delete process.env.FACEBOOK_READ_ENGAGEMENT;
+    }
+  });
+
   it("asks only for what posting to a Page needs", async () => {
     const url = new URL(await beginOAuth(await createWorkspace(), "facebook", credentials));
     expect(url.origin + url.pathname).toBe("https://www.facebook.com/v27.0/dialog/oauth");
@@ -265,5 +276,145 @@ describe("scheduling to several platforms", () => {
     await connect(workspaceId, "linkedin");
     await expect(schedule(workspaceId, ["linkedin", "facebook"])).rejects.toMatchObject({ code: "NOT_CONNECTED" });
     expect((await db().query("SELECT 1 FROM posts")).rowCount).toBe(0);
+  });
+});
+
+describe("reading engagement back from Facebook", () => {
+  async function publishedFacebookPost() {
+    const workspaceId = await createWorkspace();
+    await saveConnection({
+      workspaceId,
+      platform: "facebook",
+      mode: "live",
+      accountId: "111",
+      displayName: "Acme",
+      avatarUrl: null,
+      accessToken: "page-token",
+      scopes: "",
+      expiresInSeconds: null,
+    });
+    const { posts } = await createPosts({
+      workspaceId,
+      platforms: ["facebook"],
+      content: "Numbers please",
+      scheduledAt: new Date(Date.now() + 60_000),
+      idempotencyKey: crypto.randomUUID(),
+    });
+    await db().query(
+      "UPDATE posts SET status = 'published', remote_post_id = '111_222', published_at = now() WHERE id = $1",
+      [posts[0]!.id],
+    );
+    const { rows } = await db().query("SELECT * FROM posts WHERE id = $1", [posts[0]!.id]);
+    return rows[0];
+  }
+
+  it("stores counts and comments, using the Page token", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      calls.push(String(url));
+      return Response.json({
+        shares: { count: 1 },
+        reactions: { summary: { total_count: 7 } },
+        comments: { summary: { total_count: 1 }, data: [{ message: "Great", from: { name: "Ada" } }] },
+      });
+    });
+    const post = await publishedFacebookPost();
+
+    expect(await refreshPostEngagement(post)).toBeNull();
+
+    const { rows } = await db().query("SELECT * FROM post_metrics WHERE post_id = $1", [post.id]);
+    expect(rows[0]).toMatchObject({ reactions: 7, comments: 1, shares: 1, comments_visible: true });
+    expect(rows[0].recent_comments).toEqual([{ author: "Ada", text: "Great", at: null }]);
+    expect(calls[0]).toContain("graph.facebook.com/v27.0/111_222");
+    expect(calls[0]).toContain("access_token=page-token");
+  });
+
+  it("still shows the share count when Facebook blocks reactions and comments", async () => {
+    // Real behaviour seen with a Page token that lacks pages_read_user_content.
+    const requested: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      requested.push(decodeURIComponent(String(url)));
+      return /reactions|comments/.test(String(url))
+        ? Response.json({ error: { code: 10, message: "needs pages_read_user_content" } }, { status: 403 })
+        : Response.json({ shares: { count: 1 } });
+    });
+    const post = await publishedFacebookPost();
+
+    expect(await refreshPostEngagement(post)).toBeNull();
+
+    const { rows } = await db().query("SELECT * FROM post_metrics WHERE post_id = $1", [post.id]);
+    expect(rows[0]).toMatchObject({
+      shares: 1,
+      reactions_known: false,
+      comments_known: false,
+      comments_visible: false,
+      note: null,
+    });
+    expect(requested).toHaveLength(2); // the blocked attempt, then shares only
+    expect(requested[1]).not.toMatch(/reactions|comments/);
+  });
+
+  it("falls back to the comment count when only the detailed request fails", async () => {
+    let call = 0;
+    vi.stubGlobal("fetch", async () => {
+      call += 1;
+      return call === 1
+        ? Response.json({ error: { code: 100, message: "bad field" } }, { status: 400 })
+        : Response.json({ reactions: { summary: { total_count: 4 } }, comments: { summary: { total_count: 2 } } });
+    });
+    const post = await publishedFacebookPost();
+
+    expect(await refreshPostEngagement(post)).toBeNull();
+
+    const { rows } = await db().query("SELECT * FROM post_metrics WHERE post_id = $1", [post.id]);
+    expect(rows[0]).toMatchObject({ reactions: 4, comments: 2, comments_visible: false, comments_known: true, reactions_known: true });
+  });
+
+  it("keeps the old numbers and records why a refresh failed", async () => {
+    const post = await publishedFacebookPost();
+    vi.stubGlobal("fetch", async () => Response.json({ reactions: { summary: { total_count: 5 } } }));
+    await refreshPostEngagement(post);
+
+    vi.stubGlobal("fetch", async () => Response.json({ error: { code: 190, message: "expired" } }, { status: 400 }));
+    expect(await refreshPostEngagement(post)).toMatch(/Reconnect your Page/);
+
+    const { rows } = await db().query("SELECT * FROM post_metrics WHERE post_id = $1", [post.id]);
+    expect(rows[0]).toMatchObject({ reactions: 5 });
+    expect(rows[0].note).toMatch(/Reconnect/);
+  });
+
+  it("only refreshes live Facebook posts", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("should not be called");
+    });
+    const post = await publishedFacebookPost();
+    expect(await refreshPostEngagement({ ...post, platform: "linkedin" })).toBeNull();
+    expect(await refreshPostEngagement({ ...post, mode: "demo" })).toBeNull();
+  });
+});
+
+describe("what each kind of post shows for engagement", () => {
+  it("explains LinkedIn, waits for Facebook, and simulates demo posts", async () => {
+    const workspaceId = await createWorkspace();
+    const base = {
+      workspace_id: workspaceId,
+      status: "published",
+      author_id: "a",
+      content: "x",
+      scheduled_at: new Date(),
+      published_at: new Date(Date.now() - 600_000),
+      remote_post_id: "id",
+    };
+    const make = (id: string, platform: string, mode: string) => ({ ...base, id, platform, mode }) as never;
+
+    const views = await engagementFor([
+      make("00000000-0000-0000-0000-000000000001", "linkedin", "live"),
+      make("00000000-0000-0000-0000-000000000002", "facebook", "live"),
+      make("00000000-0000-0000-0000-000000000003", "linkedin", "demo"),
+    ]);
+
+    expect(views.get("00000000-0000-0000-0000-000000000001")).toMatchObject({ state: "unavailable" });
+    expect(views.get("00000000-0000-0000-0000-000000000002")).toEqual({ state: "pending" });
+    expect(views.get("00000000-0000-0000-0000-000000000003")).toMatchObject({ state: "ready", source: "demo" });
   });
 });

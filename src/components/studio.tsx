@@ -10,6 +10,7 @@ import { useAppState, useNow } from "./client";
 import { Composer } from "./composer";
 import { Connectors, PageChooser } from "./connectors";
 import { fireConfetti } from "./confetti";
+import { Totals } from "./engagement";
 import { EASE, Float, Reveal, Stagger, StaggerItem } from "./motion";
 import { PostCard } from "./post-card";
 
@@ -248,6 +249,8 @@ function Queue({
           <span className="animate-pulse-soft size-1.5 rounded-full bg-sage-ink" /> Updates live
         </span>
       </div>
+
+      <Totals posts={posts} />
 
       {posts.length === 0 ? (
         <Reveal className="grid place-items-center rounded-card border border-dashed border-line-strong bg-paper/60 px-6 py-12 text-center">

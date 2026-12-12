@@ -52,6 +52,10 @@ export const config = {
   get facebookApiVersion() {
     return process.env.FACEBOOK_API_VERSION || "v27.0";
   },
+  /** Ask Facebook for permission to read reactions and comments (the app must have been given it first). */
+  get facebookReadEngagement() {
+    return process.env.FACEBOOK_READ_ENGAGEMENT === "true";
+  },
   get simulatorEnabled() {
     return process.env.ENABLE_SIMULATOR !== "false";
   },

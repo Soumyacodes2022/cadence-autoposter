@@ -1,6 +1,7 @@
 import { config } from "@/lib/config";
 import { isExpired, listConnections } from "@/lib/connections";
 import { db } from "@/lib/db";
+import { engagementFor } from "@/lib/engagement";
 import { route } from "@/lib/http";
 import { pendingPageChoice } from "@/lib/oauth";
 import { PLATFORMS } from "@/lib/platforms/types";
@@ -23,6 +24,7 @@ export const GET = route(async () => {
   const connections = workspaceId ? await listConnections(workspaceId) : [];
   const posts = workspaceId ? await listPosts(workspaceId) : [];
   const pageChoice = workspaceId ? await pendingPageChoice(workspaceId) : null;
+  const engagement = await engagementFor(posts.map(({ post }) => post));
   const { rowCount } = await db().query(
     "SELECT 1 FROM worker_heartbeats WHERE last_seen_at > now() - interval '15 seconds' LIMIT 1",
   );
@@ -53,6 +55,7 @@ export const GET = route(async () => {
       remoteId: post.remote_post_id,
       error: post.last_error_message,
       scenario: post.simulate_scenario,
+      engagement: engagement.get(post.id) ?? null,
       events: events.map((event) => ({
         type: event.type,
         level: event.level,

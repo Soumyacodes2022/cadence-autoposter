@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { loadEnvFiles } from "@/lib/env-file";
 import { closeDb, migrate } from "@/lib/db";
+import { refreshDueEngagement } from "@/lib/engagement";
 import { publishToDemo } from "@/lib/platforms/demo";
 import { publishToFacebook } from "@/lib/platforms/facebook";
 import { publishToLinkedIn } from "@/lib/platforms/linkedin";
@@ -10,6 +11,7 @@ import { heartbeat, runDuePosts } from "./engine";
 
 const POLL_MS = 1000;
 const HEARTBEAT_MS = 5000;
+const ENGAGEMENT_EVERY_MS = 60_000;
 
 async function main() {
   loadEnvFiles();
@@ -34,8 +36,13 @@ async function main() {
   const timer = setInterval(beat, HEARTBEAT_MS);
   log.info("worker.started", { workerId });
 
+  let lastEngagement = 0;
   while (!stopping) {
     await runDuePosts(publishers, () => stopping).catch((error) => log.error("worker.tick_failed", { error }));
+    if (!stopping && Date.now() - lastEngagement >= ENGAGEMENT_EVERY_MS) {
+      lastEngagement = Date.now();
+      await refreshDueEngagement().catch((error) => log.error("worker.engagement_failed", { error }));
+    }
     if (stopping) break;
     await new Promise<void>((resolve) => {
       const sleep = setTimeout(resolve, POLL_MS);

@@ -99,6 +99,24 @@ Running locally needs **none** of these. `npm run dev` creates what it needs.
 
 Everything else (retry timing, API versions, hiding demo mode) is explained in [.env.example](.env.example).
 
+## Likes, comments and shares
+
+Published posts show their reactions, comments and shares, with the comments themselves under **Show comments**. Totals appear above the queue.
+
+| | What you see |
+| --- | --- |
+| **Demo posts** | Simulated numbers that grow over a couple of minutes, so you can see the screen working. They are labelled *Demo numbers*. |
+| **Facebook** | Real numbers, read from your Page every few minutes (every 5 minutes for the first day, then hourly for two weeks). Press the refresh icon on a post to read them now. |
+| **LinkedIn** | Not available. LinkedIn only lets approved partner apps read likes and comments, and a normal developer app cannot get that permission. The card says so and links to the post on LinkedIn. |
+
+**Turning on Facebook reactions and comments.** Facebook hides other people's reactions and comments from apps that lack one extra permission, `pages_read_user_content`. Without it, Cadence can show only the share count and says so on the card. To switch the rest on:
+
+1. In your Meta app, open the **Manage everything on your Page** use case → **Customize**, and click **Add** next to **pages_read_user_content**.
+2. Add this line to `.env.local`: `FACEBOOK_READ_ENGAGEMENT=true`
+3. Restart `npm run dev`, then **Disconnect** and **Connect Facebook** again so the new permission is granted.
+
+If the permission is not offered for your app, Facebook may require its app review for it. Everything else keeps working without it.
+
 ## How it works
 
 ```mermaid
@@ -159,6 +177,7 @@ PostgreSQL. The full definition is in [db/schema.sql](db/schema.sql).
 | `connections` | The connected LinkedIn / Facebook accounts, with encrypted tokens |
 | `posts` | Each post: text, time, status, attempts, result |
 | `post_events` | The timeline shown under each post |
+| `post_metrics` | The latest reactions, comments and shares read from Facebook |
 | `oauth_states`, `pending_choices` | Short-lived sign-in bookkeeping |
 | `worker_heartbeats` | Powers the "Worker live" light |
 
@@ -168,7 +187,7 @@ PostgreSQL. The full definition is in [db/schema.sql](db/schema.sql).
 npm test
 ```
 
-This runs 61 automated checks against a real temporary database: scheduling, retries, crash recovery, duplicate protection and both sign-in flows. The calls to LinkedIn and Facebook themselves are simulated in these tests.
+This runs 71 automated checks against a real temporary database: scheduling, retries, crash recovery, duplicate protection, both sign-in flows and reading engagement back. The calls to LinkedIn and Facebook themselves are simulated in these tests.
 
 ## Put it online
 
