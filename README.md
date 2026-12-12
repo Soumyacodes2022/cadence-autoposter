@@ -39,19 +39,31 @@ Facebook does not let any app post to a personal timeline, only to Pages. That i
 ### LinkedIn, step by step
 
 1. Open the link above and choose **Create app**. Give it a name and pick your Company Page.
-2. On the **Products** tab, request **Share on LinkedIn** and **Sign In with LinkedIn using OpenID Connect**. Both are self-serve.
+2. On the **Products** tab, add **both** of these. Cadence needs both, and connecting fails without either one:
+   - **Share on LinkedIn** (lets it post)
+   - **Sign In with LinkedIn using OpenID Connect** (lets it know which member you are)
 3. On the **Auth** tab, add this redirect URL: `http://localhost:3000/api/oauth/linkedin/callback`
 4. Copy the **Client ID** and **Primary Client Secret** from the same tab.
 
 ### Facebook, step by step
 
 1. Open the link above, log in, and choose **Create app**. Meta may ask you to confirm your email or phone first.
-2. Add the permissions **pages_show_list**, **pages_manage_posts** and **pages_read_engagement**. Meta renames menus often. If you cannot find them, look under the app's *Use cases* and *Facebook Login* settings.
-3. Under **Facebook Login → Settings**, add this redirect URL: `http://localhost:3000/api/oauth/facebook/callback`
+2. On the app's **Dashboard**, open the **Manage everything on your Page** use case (add it if it is not there), choose **Customize**, and click **Add** next to **pages_manage_posts** and **pages_read_engagement**. **pages_show_list** is already included. Without this step, Facebook shows *"Invalid Scopes"*.
+3. In the menu on the left, open **Facebook Login** (or **Facebook Login for Business**) → **Settings**, and add this under *Valid OAuth Redirect URIs*: `http://localhost:3000/api/oauth/facebook/callback`
 4. Under **App settings → Basic**, copy the **App ID** and **App Secret**.
 5. Leave the app in **Development** mode. That is all you need to post to your own Page. Opening it to other people requires Meta's review.
 
 If either site refuses a `localhost` address, run a free tunnel such as Cloudflare Tunnel or ngrok, then set `APP_URL` to its `https` address and use that in the redirect URLs.
+
+### If something goes wrong
+
+| You see | What it means | Fix |
+| --- | --- | --- |
+| LinkedIn: *"blocked the permission openid"* or *"profile"* | The app is missing the **Sign In with LinkedIn using OpenID Connect** product | Add it on the Products tab, then connect again |
+| LinkedIn: *"redirect_uri does not match"* | The redirect URL is not saved exactly as shown above | Re-enter it on the Auth tab, with no trailing slash |
+| Facebook: *"Invalid Scopes"* | The app does not have the Page permissions yet | Add them to the **Manage everything on your Page** use case (step 2 above) |
+| Facebook: *"No Facebook Page found"* | You have no Page, or you did not tick one in Facebook's permission screen | Create a Page, then connect again and select it |
+| Connect asks for an ID and secret again | The values are not in `.env.local`, or the app was not restarted | Check the file, then restart `npm run dev` |
 
 ### Give the values to Cadence
 
