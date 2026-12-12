@@ -9,7 +9,7 @@ Write a post once, schedule it, and Cadence publishes it to **LinkedIn** and **F
 ## What it does
 
 - **Connect your accounts** with the official sign-in screens of LinkedIn and Facebook, like any other connector.
-- **Schedule a post** for a date and time, to one platform or both.
+- **Schedule a post** for a date and time, to one platform or both, with up to four pictures if you like.
 - **Watch it happen.** Each post moves through *Scheduled → Sending → Published* (or *Failed*), live on the page.
 - **Handles trouble for you.** Temporary errors are retried with longer and longer waits. Real errors stop and tell you why.
 
@@ -101,6 +101,16 @@ Running locally needs **none** of these. `npm run dev` creates what it needs.
 
 Everything else (retry timing, API versions, hiding demo mode) is explained in [.env.example](.env.example).
 
+## Pictures
+
+Add up to **four images** (JPG, PNG or GIF, 8 MB each) by clicking **Add images**, dragging them onto the composer, or pasting them. You see them in the live preview, and on each post card afterwards.
+
+- **LinkedIn:** one picture is posted as a single image, two or more as a multi-image post.
+- **Facebook:** one picture becomes a photo post with your text as the caption. Several are attached together to one post.
+- **Safe to retry:** pictures are uploaded first, and the post itself is created last. If an upload fails, Cadence simply tries again and nothing has been posted. The "might already be live" rule starts only at that final step, so a picture upload can never cause a duplicate.
+- **Stored with the post:** the files are kept in the database until the post is removed, so a post scheduled for next week still has its pictures.
+- Video is not supported yet.
+
 ## Likes, comments and shares
 
 Published posts show their reactions, comments and shares, with the comments themselves under **Show comments**. Totals appear above the queue.
@@ -178,6 +188,7 @@ PostgreSQL. The full definition is in [db/schema.sql](db/schema.sql).
 | `workspaces` | One per browser |
 | `connections` | The connected LinkedIn / Facebook accounts, with encrypted tokens |
 | `posts` | Each post: text, time, status, attempts, result |
+| `media`, `post_media` | The pictures, and which post uses which |
 | `post_events` | The timeline shown under each post |
 | `post_metrics` | The latest reactions, comments and shares read from Facebook |
 | `oauth_states`, `pending_choices` | Short-lived sign-in bookkeeping |
@@ -189,7 +200,7 @@ PostgreSQL. The full definition is in [db/schema.sql](db/schema.sql).
 npm test
 ```
 
-This runs 71 automated checks against a real temporary database: scheduling, retries, crash recovery, duplicate protection, both sign-in flows and reading engagement back. The calls to LinkedIn and Facebook themselves are simulated in these tests.
+This runs 89 automated checks against a real temporary database: scheduling, retries, crash recovery, duplicate protection, both sign-in flows, picture uploads and reading engagement back. The calls to LinkedIn and Facebook themselves are simulated in these tests.
 
 ## Put it online
 
@@ -197,7 +208,7 @@ Any host that can run one container and a PostgreSQL database will do. A [Docker
 
 ## Good to know
 
-- Text posts only for now. No images or links with previews.
+- Text and pictures only. No video, and no links with previews.
 - LinkedIn posts are public. Facebook posts go to the chosen Page.
 - Built with Next.js, PostgreSQL and the same animation toolkit as the Growth Creator Platform.
 - The LinkedIn and Facebook logos belong to their owners and are used only to identify those services.

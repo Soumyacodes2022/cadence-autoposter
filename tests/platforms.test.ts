@@ -6,11 +6,13 @@ import { beginOAuth, choosePage, completeOAuth, pendingPageChoice } from "@/lib/
 import { publishToFacebook } from "@/lib/platforms/facebook";
 import { publishToLinkedIn } from "@/lib/platforms/linkedin";
 import type { Platform } from "@/lib/platforms/types";
-import { createPosts } from "@/lib/posts";
+import { acceptImage, loadPostImages } from "@/lib/media";
+import { createPosts, deletePost } from "@/lib/posts";
 
 // LinkedIn and Facebook are stubbed: these pin down exactly what we send them.
 beforeAll(async () => {
   process.env.APP_URL = "http://localhost:3000";
+  process.env.LINKEDIN_IMAGE_SETTLE_MS = "0";
   await migrate();
 });
 afterAll(closeDb);
@@ -200,6 +202,8 @@ describe("publish requests", () => {
     content,
     scenario: null,
     attempt: 1,
+    images: [] as { data: Buffer; mime: string }[],
+    beforeSend: async () => true,
   });
 
   it("matches the LinkedIn Posts API contract", async () => {
@@ -416,5 +420,203 @@ describe("what each kind of post shows for engagement", () => {
     expect(views.get("00000000-0000-0000-0000-000000000001")).toMatchObject({ state: "unavailable" });
     expect(views.get("00000000-0000-0000-0000-000000000002")).toEqual({ state: "pending" });
     expect(views.get("00000000-0000-0000-0000-000000000003")).toMatchObject({ state: "ready", source: "demo" });
+  });
+});
+
+describe("publishing pictures", () => {
+  const picture = (name: string) => ({ data: Buffer.from(`bytes of ${name}`), mime: "image/png" });
+  const base = { accessToken: "tok", scenario: null, attempt: 1, content: "With pictures" };
+
+  /** Records, in order, every request and the moment the point of no return is crossed. */
+  function recorder(handler: (url: string, init: RequestInit | undefined, calls: string[]) => Response) {
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      calls.push(`${init?.method ?? "GET"} ${url.replace(/^https:\/\/[^/]+/, "")}`);
+      return handler(url, init, calls);
+    });
+    const beforeSend = vi.fn(async () => {
+      calls.push("--- beforeSend ---");
+      return true;
+    });
+    return { calls, beforeSend };
+  }
+
+  const linkedinHandler = (url: string, init: RequestInit | undefined) => {
+    if (url.includes("action=initializeUpload")) {
+      const n = Math.random().toString(36).slice(2, 8);
+      return Response.json({ value: { uploadUrl: `https://upload.example/${n}`, image: `urn:li:image:${n}` } });
+    }
+    if (init?.method === "PUT") return new Response(null, { status: 201 });
+    return new Response(null, { status: 201, headers: { "x-restli-id": "urn:li:share:9" } });
+  };
+
+  it("LinkedIn: uploads one picture, then posts it, crossing the line only after the upload", async () => {
+    let posted: Record<string, any> = {};
+    const { calls, beforeSend } = recorder((url, init, log) => {
+      if (url.endsWith("/rest/posts")) posted = JSON.parse(init!.body as string);
+      return linkedinHandler(url, init);
+    });
+
+    const result = await publishToLinkedIn({ ...base, platform: "linkedin", accountId: "abc", images: [picture("one")], beforeSend });
+
+    expect(result).toEqual({ kind: "published", urn: "urn:li:share:9" });
+    expect(calls.map((c) => c.split("?")[0]!.replace(/^PUT \/\w{6}$/, "PUT /<id>"))).toEqual([
+      "POST /rest/images",
+      "PUT /<id>",
+      "--- beforeSend ---",
+      "POST /rest/posts",
+    ]);
+    expect(posted.content).toEqual({ media: { id: expect.stringMatching(/^urn:li:image:/) } });
+    expect(posted.author).toBe("urn:li:person:abc");
+  });
+
+  it("LinkedIn: sends several pictures as one multi-image post", async () => {
+    let posted: Record<string, any> = {};
+    const { beforeSend } = recorder((url, init) => {
+      if (url.endsWith("/rest/posts")) posted = JSON.parse(init!.body as string);
+      return linkedinHandler(url, init);
+    });
+    await publishToLinkedIn({ ...base, platform: "linkedin", accountId: "abc", images: [picture("a"), picture("b"), picture("c")], beforeSend });
+    expect(posted.content.multiImage.images).toHaveLength(3);
+    expect(posted.content.media).toBeUndefined();
+  });
+
+  it("LinkedIn: a failed upload is retried and never crosses the line", async () => {
+    const { calls, beforeSend } = recorder((url, init) =>
+      init?.method === "PUT" ? new Response("busy", { status: 503 }) : linkedinHandler(url, init),
+    );
+    const result = await publishToLinkedIn({ ...base, platform: "linkedin", accountId: "abc", images: [picture("one")], beforeSend });
+    expect(result.kind).toBe("retryable");
+    expect(beforeSend).not.toHaveBeenCalled();
+    expect(calls.some((c) => c.includes("/rest/posts"))).toBe(false);
+  });
+
+  it("LinkedIn: a picture that is still processing is retried, not rejected for good", async () => {
+    const { beforeSend } = recorder((url, init) =>
+      url.endsWith("/rest/posts")
+        ? new Response(JSON.stringify({ message: "Image urn:li:image:1 is still processing" }), { status: 422 })
+        : linkedinHandler(url, init),
+    );
+    const result = await publishToLinkedIn({ ...base, platform: "linkedin", accountId: "abc", images: [picture("one")], beforeSend });
+    expect(result).toMatchObject({ kind: "retryable", code: "IMAGE_PROCESSING" });
+  });
+
+  it("stops without posting when the worker lost its claim", async () => {
+    const { calls } = recorder(linkedinHandler);
+    const result = await publishToLinkedIn({ ...base, platform: "linkedin", accountId: "abc", images: [picture("one")], beforeSend: async () => false });
+    expect(result).toEqual({ kind: "aborted" });
+    expect(calls.some((c) => c.includes("/rest/posts"))).toBe(false);
+  });
+
+  it("Facebook: one picture is a single photo post with a caption, answered with the post id", async () => {
+    let form: FormData | undefined;
+    const { calls, beforeSend } = recorder((url, init) => {
+      form = init!.body as FormData;
+      return Response.json({ id: "photo1", post_id: "111_333" });
+    });
+
+    const result = await publishToFacebook({ ...base, platform: "facebook", accountId: "111", images: [picture("one")], beforeSend });
+
+    expect(result).toEqual({ kind: "published", urn: "111_333" });
+    expect(calls).toEqual(["--- beforeSend ---", "POST /v27.0/111/photos"]);
+    expect(form!.get("caption")).toBe("With pictures");
+    expect(form!.get("published")).toBe("true");
+    expect(form!.get("access_token")).toBe("tok");
+    expect((form!.get("source") as File).type).toBe("image/png");
+  });
+
+  it("Facebook: several pictures are uploaded unpublished, then attached to one post", async () => {
+    let feed: URLSearchParams | undefined;
+    let n = 0;
+    const { calls, beforeSend } = recorder((url, init) => {
+      if (url.endsWith("/photos")) {
+        expect((init!.body as FormData).get("published")).toBe("false");
+        return Response.json({ id: `photo${++n}` });
+      }
+      feed = init!.body as URLSearchParams;
+      return Response.json({ id: "111_444" });
+    });
+
+    const result = await publishToFacebook({ ...base, platform: "facebook", accountId: "111", images: [picture("a"), picture("b")], beforeSend });
+
+    expect(result).toEqual({ kind: "published", urn: "111_444" });
+    expect(calls).toEqual(["POST /v27.0/111/photos", "POST /v27.0/111/photos", "--- beforeSend ---", "POST /v27.0/111/feed"]);
+    expect(feed!.get("message")).toBe("With pictures");
+    expect(JSON.parse(feed!.get("attached_media[0]")!)).toEqual({ media_fbid: "photo1" });
+    expect(JSON.parse(feed!.get("attached_media[1]")!)).toEqual({ media_fbid: "photo2" });
+  });
+
+  it("Facebook: a failed photo upload is retried and never crosses the line", async () => {
+    const { calls, beforeSend } = recorder(() => new Response("", { status: 503 }));
+    const result = await publishToFacebook({ ...base, platform: "facebook", accountId: "111", images: [picture("a"), picture("b")], beforeSend });
+    expect(result.kind).toBe("retryable");
+    expect(beforeSend).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe("storing pictures with posts", () => {
+  const png = (tag: string) => acceptImage(Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(tag)]), `${tag}.png`);
+
+  async function workspaceWithBoth() {
+    const workspaceId = await createWorkspace();
+    for (const platform of ["linkedin", "facebook"] as const) {
+      await saveConnection({
+        workspaceId,
+        platform,
+        mode: "live",
+        accountId: `${platform}-${workspaceId}`,
+        displayName: platform,
+        avatarUrl: null,
+        accessToken: "t",
+        scopes: "",
+        expiresInSeconds: null,
+      });
+    }
+    return workspaceId;
+  }
+  const schedule = (workspaceId: string, images: ReturnType<typeof png>[], content = "With pictures") =>
+    createPosts({
+      workspaceId,
+      platforms: ["linkedin", "facebook"],
+      content,
+      scheduledAt: new Date(Date.now() + 60_000),
+      idempotencyKey: crypto.randomUUID(),
+      images,
+    });
+  const count = async (table: string) => Number((await db().query(`SELECT count(*) FROM ${table}`)).rows[0].count);
+
+  it("keeps each picture once and links it to every platform's post, in order", async () => {
+    const workspaceId = await workspaceWithBoth();
+    const { posts } = await schedule(workspaceId, [png("one"), png("two")]);
+
+    expect(await count("media")).toBe(2);
+    expect(await count("post_media")).toBe(4);
+    const loaded = await loadPostImages(posts[0]!.id);
+    expect(loaded.map((image) => image.data.toString().slice(8))).toEqual(["one", "two"]);
+  });
+
+  it("allows the same words with different pictures, but not the same words and pictures", async () => {
+    const workspaceId = await workspaceWithBoth();
+    await schedule(workspaceId, [png("one")]);
+    await expect(schedule(workspaceId, [png("one")])).rejects.toMatchObject({ code: "DUPLICATE_POST" });
+    await expect(schedule(workspaceId, [png("two")])).resolves.toBeDefined();
+    await expect(schedule(workspaceId, [])).resolves.toBeDefined(); // text only is yet another post
+  });
+
+  it("refuses more than four pictures", async () => {
+    const workspaceId = await workspaceWithBoth();
+    await expect(schedule(workspaceId, [1, 2, 3, 4, 5].map((n) => png(`p${n}`)))).rejects.toMatchObject({ code: "TOO_MANY_IMAGES" });
+  });
+
+  it("deletes pictures once no post uses them", async () => {
+    const workspaceId = await workspaceWithBoth();
+    const { posts } = await schedule(workspaceId, [png("one")]);
+
+    await deletePost(workspaceId, posts[0]!.id);
+    expect(await count("media")).toBe(1); // the other platform's post still uses it
+    await deletePost(workspaceId, posts[1]!.id);
+    expect(await count("media")).toBe(0);
   });
 });

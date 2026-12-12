@@ -127,3 +127,25 @@ CREATE TABLE IF NOT EXISTS post_metrics (
 
 ALTER TABLE post_metrics ADD COLUMN IF NOT EXISTS comments_known boolean NOT NULL DEFAULT true;
 ALTER TABLE post_metrics ADD COLUMN IF NOT EXISTS reactions_known boolean NOT NULL DEFAULT true;
+
+-- Images attached to posts. Stored once per workspace (by content hash) and
+-- kept until the post that uses them is removed.
+CREATE TABLE IF NOT EXISTS media (
+  id            uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  workspace_id  uuid        NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  sha256        text        NOT NULL,
+  mime          text        NOT NULL CHECK (mime IN ('image/jpeg', 'image/png', 'image/gif')),
+  bytes         int         NOT NULL,
+  data          bytea       NOT NULL,
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (workspace_id, sha256)
+);
+
+CREATE TABLE IF NOT EXISTS post_media (
+  post_id   uuid NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+  position  int  NOT NULL,
+  media_id  uuid NOT NULL REFERENCES media(id),
+  PRIMARY KEY (post_id, position)
+);
+
+CREATE INDEX IF NOT EXISTS post_media_by_media ON post_media (media_id);

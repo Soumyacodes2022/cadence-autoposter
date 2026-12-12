@@ -42,6 +42,8 @@ export type PostView = {
   remoteId: string | null;
   error: string | null;
   scenario: Scenario | null;
+  /** Addresses of the attached pictures, in order. */
+  images: string[];
   /** Likes, comments and shares. null until the post is published. */
   engagement: EngagementView | null;
   events: { type: string; level: EventLevel; message: string; at: string }[];

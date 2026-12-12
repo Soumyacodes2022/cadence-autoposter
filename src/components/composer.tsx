@@ -1,17 +1,23 @@
 "use client";
 
-import { Check, FlaskConical, Globe2, MessageSquare, Repeat2, Send, ThumbsUp } from "lucide-react";
+import { Check, FlaskConical, Globe2, ImagePlus, MessageSquare, Repeat2, Send, ThumbsUp, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
 import { PLATFORM_LABEL, PLATFORMS, type Platform, type Scenario } from "@/lib/platforms/types";
 import type { AppState, ConnectionView } from "@/lib/view";
 import { PlatformMark } from "./brand";
-import { api, formatWhen } from "./client";
+import { apiForm, formatWhen } from "./client";
+import { Gallery } from "./gallery";
 import { EASE } from "./motion";
 import { Avatar, Button, Segmented } from "./ui";
 
 const LIMIT = 3000;
+const MAX_IMAGES = 4;
+const MAX_IMAGE_MB = 8;
+const IMAGE_TYPES = ["image/jpeg", "image/png", "image/gif"];
+
+type Attachment = { id: string; file: File; url: string };
 
 const WHEN = [
   { value: "now", label: "Right away" },
@@ -68,6 +74,35 @@ export function Composer({
   const [zone, setZone] = useState("");
   const [selected, setSelected] = useState<Platform[]>([]);
   const [previewing, setPreviewing] = useState<Platform | null>(null);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  // Free the in-browser copies of the pictures when the composer goes away.
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  useEffect(() => () => attachmentsRef.current.forEach((a) => URL.revokeObjectURL(a.url)), []);
+
+  function addFiles(list: FileList | File[]) {
+    const problems: string[] = [];
+    const good: File[] = [];
+    for (const file of Array.from(list)) {
+      if (!IMAGE_TYPES.includes(file.type)) problems.push(`${file.name} is not a JPG, PNG or GIF picture.`);
+      else if (file.size > MAX_IMAGE_MB * 1024 * 1024) problems.push(`${file.name} is larger than ${MAX_IMAGE_MB} MB.`);
+      else good.push(file);
+    }
+    const room = MAX_IMAGES - attachments.length;
+    if (good.length > room) problems.push(`A post can have up to ${MAX_IMAGES} images.`);
+    const added = good.slice(0, Math.max(0, room)).map((file) => ({ id: crypto.randomUUID(), file, url: URL.createObjectURL(file) }));
+    if (added.length) setAttachments((current) => [...current, ...added]);
+    if (problems.length) onError(problems[0]!);
+  }
+
+  function removeAttachment(id: string) {
+    const gone = attachments.find((a) => a.id === id);
+    if (gone) URL.revokeObjectURL(gone.url);
+    setAttachments((current) => current.filter((a) => a.id !== id));
+  }
 
   useEffect(() => setZone(Intl.DateTimeFormat().resolvedOptions().timeZone), []);
 
@@ -93,7 +128,7 @@ export function Composer({
   // One key per distinct draft: resending the same draft (double click, flaky
   // network) can never create a second post.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const idempotencyKey = useMemo(() => crypto.randomUUID(), [content, when, custom, scenario, submitted, active.join()]);
+  const idempotencyKey = useMemo(() => crypto.randomUUID(), [content, when, custom, scenario, submitted, active.join(), attachments.map((a) => a.id).join()]);
 
   const length = content.trim().length;
   const over = length > LIMIT;
@@ -104,14 +139,22 @@ export function Composer({
     if (!scheduledAt) return onError("Pick a date and time.");
     setBusy(true);
     try {
-      await api("/api/posts", "POST", {
-        content,
-        platforms: active,
-        scheduledAt: scheduledAt.toISOString(),
-        idempotencyKey,
-        scenario: hasDemo ? scenario : undefined,
-      });
+      const form = new FormData();
+      form.append(
+        "payload",
+        JSON.stringify({
+          content,
+          platforms: active,
+          scheduledAt: scheduledAt.toISOString(),
+          idempotencyKey,
+          scenario: hasDemo ? scenario : undefined,
+        }),
+      );
+      for (const attachment of attachments) form.append("images", attachment.file, attachment.file.name);
+      await apiForm("/api/posts", form);
       setContent("");
+      attachments.forEach((a) => URL.revokeObjectURL(a.url));
+      setAttachments([]);
       setSubmitted((n) => n + 1);
       const where = active.map((platform) => PLATFORM_LABEL[platform]).join(" and ");
       await onScheduled(when === "now" ? `Queued for ${where}. Publishing now.` : `Scheduled for ${formatWhen(scheduledAt)} on ${where}.`);
@@ -124,7 +167,27 @@ export function Composer({
 
   return (
     <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_380px]">
-      <section className="overflow-hidden rounded-card border border-line bg-paper shadow-soft" aria-label="Compose">
+      <section
+        className={cn(
+          "relative overflow-hidden rounded-card border bg-paper shadow-soft transition-colors duration-300",
+          dragging ? "border-evergreen-600 bg-evergreen-50/40" : "border-line",
+        )}
+        aria-label="Compose"
+        onDragOver={(event) => {
+          if (event.dataTransfer.types.includes("Files")) {
+            event.preventDefault();
+            setDragging(true);
+          }
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+        }}
+        onDrop={(event) => {
+          event.preventDefault();
+          setDragging(false);
+          addFiles(event.dataTransfer.files);
+        }}
+      >
         <div className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3.5">
           <span className="mr-1 text-xs font-medium tracking-wide text-faint uppercase">Publish to</span>
           {PLATFORMS.map((platform) => {
@@ -168,6 +231,12 @@ export function Composer({
         <textarea
           value={content}
           onChange={(event) => setContent(event.target.value)}
+          onPaste={(event) => {
+            if (event.clipboardData.files.length) {
+              event.preventDefault();
+              addFiles(event.clipboardData.files);
+            }
+          }}
           onKeyDown={(event) => {
             if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && length && !over && !busy && active.length) {
               void schedule();
@@ -178,6 +247,63 @@ export function Composer({
           rows={7}
           className="block w-full resize-y bg-transparent p-5 text-[15px] leading-relaxed outline-none placeholder:text-faint"
         />
+
+        <div className="px-5 pb-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <AnimatePresence initial={false} mode="popLayout">
+              {attachments.map((attachment, index) => (
+                <motion.div
+                  key={attachment.id}
+                  layout
+                  initial={{ opacity: 0, scale: 0.8 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.8 }}
+                  transition={{ duration: 0.35, ease: EASE }}
+                  className="group relative"
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={attachment.url} alt={`Attached image ${index + 1}`} className="size-20 rounded-2xl border border-line object-cover shadow-soft" />
+                  <button
+                    type="button"
+                    onClick={() => removeAttachment(attachment.id)}
+                    aria-label={`Remove image ${index + 1}`}
+                    className="absolute -top-2 -right-2 grid size-6 place-items-center rounded-full bg-ink text-white opacity-90 shadow-soft transition hover:scale-110 hover:opacity-100"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </motion.div>
+              ))}
+            </AnimatePresence>
+            {attachments.length < MAX_IMAGES && (
+              <motion.button
+                layout
+                type="button"
+                onClick={() => fileInput.current?.click()}
+                className="flex h-20 min-w-20 flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-line-strong px-3 text-xs font-medium text-quiet transition hover:border-evergreen-600 hover:bg-evergreen-50 hover:text-evergreen"
+              >
+                <ImagePlus className="size-5" />
+                {attachments.length ? "Add more" : "Add images"}
+              </motion.button>
+            )}
+            {!attachments.length && (
+              <p className="text-xs text-faint">
+                Or drop or paste pictures here. JPG, PNG or GIF, up to {MAX_IMAGES} images, {MAX_IMAGE_MB} MB each.
+              </p>
+            )}
+          </div>
+          <input
+            ref={fileInput}
+            type="file"
+            accept={IMAGE_TYPES.join(",")}
+            multiple
+            hidden
+            aria-label="Add images"
+            onChange={(event) => {
+              if (event.target.files) addFiles(event.target.files);
+              event.target.value = ""; // allow choosing the same file again
+            }}
+          />
+        </div>
 
         <div className="space-y-4 border-t border-line p-5">
           <fieldset>
@@ -266,7 +392,7 @@ export function Composer({
           )}
         </div>
         {showing && byPlatform.get(showing) ? (
-          <Preview platform={showing} connection={byPlatform.get(showing)!} content={content} time={when === "custom" ? time : null} />
+          <Preview platform={showing} connection={byPlatform.get(showing)!} content={content} images={attachments.map((a) => a.url)} time={when === "custom" ? time : null} />
         ) : (
           <p className="py-10 text-center text-sm text-faint">Choose a platform to see a preview.</p>
         )}
@@ -307,11 +433,13 @@ function Preview({
   platform,
   connection,
   content,
+  images,
   time,
 }: {
   platform: Platform;
   connection: ConnectionView;
   content: string;
+  images: string[];
   time: Date | null;
 }) {
   const linkedin = platform === "linkedin";
@@ -346,6 +474,7 @@ function Preview({
           <span className="text-faint">Your post will appear here.</span>
         )}
       </p>
+      <Gallery urls={images} />
       <div className="mt-4 flex justify-around border-t border-line pt-3 text-xs text-faint" aria-hidden>
         {[
           [ThumbsUp, "Like"],

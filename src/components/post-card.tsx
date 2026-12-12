@@ -9,6 +9,7 @@ import type { PostView } from "@/lib/view";
 import { PlatformMark } from "./brand";
 import { api, formatClock, formatCountdown, formatWhen } from "./client";
 import { EngagementPanel } from "./engagement";
+import { Gallery } from "./gallery";
 import { EASE } from "./motion";
 import { Button, ConfirmButton } from "./ui";
 
@@ -81,6 +82,7 @@ export function PostCard({
       </div>
 
       <p className="mt-3.5 line-clamp-3 text-sm leading-relaxed break-words whitespace-pre-wrap">{post.content}</p>
+      <Gallery urls={post.images} variant="strip" />
 
       <Rail post={post} />
       {retrying && <RetryBar post={post} now={now} target={target} />}

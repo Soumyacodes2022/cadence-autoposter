@@ -7,8 +7,11 @@ import { PLATFORM_LABEL, type Publisher } from "./types";
  * Stand-in for LinkedIn and Facebook so anyone can watch every failure path
  * without a developer app. Responses go through the same classifier as real ones.
  */
-export const publishToDemo: Publisher = async ({ platform, scenario, attempt }) => {
-  await new Promise((resolve) => setTimeout(resolve, 900));
+export const publishToDemo: Publisher = async ({ platform, scenario, attempt, images, beforeSend }) => {
+  // "Uploading" takes a little while, just like the real thing.
+  await new Promise((resolve) => setTimeout(resolve, 500 + images.length * 400));
+  if (!(await beforeSend())) return { kind: "aborted" };
+  await new Promise((resolve) => setTimeout(resolve, 400));
 
   const service = PLATFORM_LABEL[platform];
   const respond = (status: number, headers: Record<string, string> = {}, message = "") =>

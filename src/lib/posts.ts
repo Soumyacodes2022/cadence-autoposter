@@ -4,6 +4,7 @@ import { getConnection, isExpired, type Connection } from "./connections";
 import { sha256 } from "./crypto";
 import { db, transaction } from "./db";
 import { AppError } from "./errors";
+import { MAX_IMAGES, removeUnusedMedia, type StoredImage } from "./media";
 import { PLATFORM_LABEL, type Mode, type Platform, type Scenario } from "./platforms/types";
 import { log } from "./log";
 
@@ -41,8 +42,14 @@ const MAX_PENDING_PER_WORKSPACE = 25;
 
 export const normalizeContent = (content: string) => content.replace(/\r\n/g, "\n").trim();
 
-/** Whitespace-insensitive, so trivial edits do not slip past duplicate checks. */
-export const contentHash = (content: string) => sha256(content.normalize("NFC").replace(/\s+/g, " ").trim());
+/**
+ * Whitespace-insensitive, so trivial edits do not slip past duplicate checks.
+ * The pictures are part of what makes a post the same or different.
+ */
+export function contentHash(content: string, imageHashes: string[] = []) {
+  const text = content.normalize("NFC").replace(/\s+/g, " ").trim();
+  return sha256(imageHashes.length ? `${text}\n--images--\n${imageHashes.join(",")}` : text);
+}
 
 export async function addEvent(
   client: pg.Pool | pg.PoolClient,
@@ -87,7 +94,9 @@ export async function createPosts(input: {
   scheduledAt: Date;
   idempotencyKey: string;
   scenario?: Scenario | null;
+  images?: StoredImage[];
 }): Promise<{ posts: PostRow[]; replayed: boolean }> {
+  const images = input.images ?? [];
   const platforms = [...new Set(input.platforms)];
   if (!platforms.length) throw new AppError(400, "NO_PLATFORM", "Choose where to publish.");
 
@@ -100,6 +109,7 @@ export async function createPosts(input: {
   if (content.length > MAX_CONTENT_LENGTH) {
     throw new AppError(400, "TOO_LONG", `Keep the post under ${MAX_CONTENT_LENGTH} characters.`);
   }
+  if (images.length > MAX_IMAGES) throw new AppError(400, "TOO_MANY_IMAGES", `Attach at most ${MAX_IMAGES} images.`);
   if (input.scheduledAt.getTime() < Date.now() - 60_000) {
     throw new AppError(400, "IN_THE_PAST", "Pick a time that has not passed.");
   }
@@ -107,7 +117,7 @@ export async function createPosts(input: {
     throw new AppError(400, "TOO_FAR", "Pick a time within the next year.");
   }
 
-  const hash = contentHash(content);
+  const hash = contentHash(content, images.map((image) => image.sha256));
   const targets: { platform: Platform; connection: Connection }[] = [];
   for (const platform of platforms) {
     const connection = await requireUsableConnection(input.workspaceId, platform, input.scheduledAt);
@@ -132,6 +142,16 @@ export async function createPosts(input: {
 
   try {
     const posts = await transaction(async (client) => {
+      // Each distinct picture is stored once and shared by every platform's post.
+      const mediaIds: string[] = [];
+      for (const image of images) {
+        const { rows } = await client.query<{ id: string }>(
+          `INSERT INTO media (workspace_id, sha256, mime, bytes, data) VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (workspace_id, sha256) DO UPDATE SET sha256 = EXCLUDED.sha256 RETURNING id`,
+          [input.workspaceId, image.sha256, image.mime, image.data.length, image.data],
+        );
+        mediaIds.push(rows[0]!.id);
+      }
       const created: PostRow[] = [];
       for (const { platform, connection } of targets) {
         const { rows } = await client.query<PostRow>(
@@ -152,9 +172,21 @@ export async function createPosts(input: {
           ],
         );
         const post = rows[0]!;
-        await addEvent(client, post.id, "scheduled", "info", "Post scheduled", {
-          scheduledAt: input.scheduledAt.toISOString(),
-        });
+        for (const [position, mediaId] of mediaIds.entries()) {
+          await client.query("INSERT INTO post_media (post_id, position, media_id) VALUES ($1, $2, $3)", [
+            post.id,
+            position,
+            mediaId,
+          ]);
+        }
+        await addEvent(
+          client,
+          post.id,
+          "scheduled",
+          "info",
+          images.length ? `Post scheduled with ${images.length} image${images.length === 1 ? "" : "s"}` : "Post scheduled",
+          { scheduledAt: input.scheduledAt.toISOString(), images: images.length },
+        );
         created.push(post);
       }
       return created;
@@ -185,6 +217,7 @@ export async function deletePost(workspaceId: string, postId: string) {
     [postId, workspaceId],
   );
   if (!rowCount) throw new AppError(409, "NOT_CANCELLABLE", "This post can no longer be removed.");
+  await removeUnusedMedia(workspaceId);
   log.info("post.removed", { postId });
 }
 
@@ -251,7 +284,13 @@ export async function listPosts(workspaceId: string) {
   for (const { post_id, ...event } of events) {
     byPost.set(post_id, [...(byPost.get(post_id) ?? []), event]);
   }
-  return posts.map((post) => ({ post, events: byPost.get(post.id) ?? [] }));
+  const { rows: media } = await db().query<{ post_id: string; media_id: string }>(
+    "SELECT post_id, media_id FROM post_media WHERE post_id = ANY($1) ORDER BY position",
+    [posts.map((post) => post.id)],
+  );
+  const imagesByPost = new Map<string, string[]>();
+  for (const { post_id, media_id } of media) imagesByPost.set(post_id, [...(imagesByPost.get(post_id) ?? []), media_id]);
+  return posts.map((post) => ({ post, events: byPost.get(post.id) ?? [], mediaIds: imagesByPost.get(post.id) ?? [] }));
 }
 
 export { isExpired };

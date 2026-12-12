@@ -21,7 +21,14 @@ export type PublishResult =
   | { kind: "published"; urn: string | null; reconciled?: boolean }
   | { kind: "retryable"; code: string; message: string; httpStatus?: number; retryAfterSeconds?: number }
   | { kind: "permanent"; code: string; message: string; httpStatus?: number }
-  | { kind: "unknown"; code: string; message: string; httpStatus?: number };
+  | { kind: "unknown"; code: string; message: string; httpStatus?: number }
+  /** The worker lost its lease before the point of no return, so nothing was posted. */
+  | { kind: "aborted" };
+
+/** A result that says something happened to the post (everything except "aborted"). */
+export type SettledResult = Exclude<PublishResult, { kind: "aborted" }>;
+
+export type PublishImage = { data: Buffer; mime: string };
 
 export type PublishInput = {
   platform: Platform;
@@ -31,6 +38,13 @@ export type PublishInput = {
   content: string;
   scenario: Scenario | null;
   attempt: number;
+  images: PublishImage[];
+  /**
+   * Call this immediately before the request that creates the post. Everything
+   * before it (such as uploading pictures) is safe to repeat; after it, the post
+   * may be live. Returns false if the worker no longer owns this post.
+   */
+  beforeSend: () => Promise<boolean>;
 };
 
 export type Publisher = (input: PublishInput) => Promise<PublishResult>;

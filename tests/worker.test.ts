@@ -3,6 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createWorkspace, deleteConnection, saveConnection } from "@/lib/connections";
 import { closeDb, db, migrate } from "@/lib/db";
 import type { PublishResult, Publisher } from "@/lib/platforms/types";
+import { acceptImage } from "@/lib/media";
 import { createPosts, deletePost, markPublished, retryPost, type PostRow } from "@/lib/posts";
 import { claimNextPost, processPost, runDuePosts, type Publishers } from "@/worker/engine";
 
@@ -18,8 +19,9 @@ const busy: PublishResult = { kind: "retryable", code: "HTTP_503", message: "Bus
 /** A publisher that returns the given results in order and counts its calls. */
 function fake(...results: PublishResult[]) {
   const calls: string[] = [];
-  const publish: Publisher = async ({ content }) => {
+  const publish: Publisher = async ({ content, beforeSend }) => {
     calls.push(content);
+    await beforeSend();
     await new Promise((resolve) => setTimeout(resolve, 20));
     return results[Math.min(calls.length, results.length) - 1]!;
   };
@@ -244,5 +246,62 @@ describe("crashed workers", () => {
     await processPost(stale!, publishers); // the stalled one wakes up
 
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("posts with pictures", () => {
+  const picture = acceptImage(Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("pic")]), "pic.png");
+  const withPicture = (workspaceId: string) =>
+    createPosts({
+      workspaceId,
+      platforms: ["linkedin"],
+      content: "Look at this",
+      scheduledAt: new Date(Date.now() - 1000),
+      idempotencyKey: randomUUID(),
+      images: [picture],
+    }).then(({ posts }) => posts[0]!);
+
+  const sendMark = async (id: string) =>
+    (await db().query("SELECT send_started_at FROM posts WHERE id = $1", [id])).rows[0].send_started_at as Date | null;
+
+  it("hands the pictures over and marks the send only when the publisher says it is about to create the post", async () => {
+    const post = await withPicture(await connectedWorkspace());
+    const seen: { images: number; markedBefore: boolean; markedAfter: boolean } = { images: 0, markedBefore: true, markedAfter: false };
+    const publish: Publisher = async ({ images, beforeSend }) => {
+      seen.images = images.length;
+      seen.markedBefore = (await sendMark(post.id)) !== null;
+      await beforeSend();
+      seen.markedAfter = (await sendMark(post.id)) !== null;
+      return published;
+    };
+
+    await runDuePosts({ linkedin: publish, facebook: publish, demo: publish });
+
+    expect(seen).toEqual({ images: 1, markedBefore: false, markedAfter: true });
+    expect((await load(post.id)).status).toBe("published");
+  });
+
+  it("simply retries when something breaks while the pictures are still being prepared", async () => {
+    const post = await withPicture(await connectedWorkspace());
+    const crash: Publisher = async () => {
+      throw new Error("disk exploded");
+    };
+
+    await runDuePosts({ linkedin: crash, facebook: crash, demo: crash });
+
+    // Nothing could have been posted yet, so it is queued again, not held for review.
+    expect(await load(post.id)).toMatchObject({ status: "scheduled", outcome_unknown: false, send_started_at: null });
+  });
+
+  it("holds the post for review if it breaks after the point of no return", async () => {
+    const post = await withPicture(await connectedWorkspace());
+    const crashAfter: Publisher = async ({ beforeSend }) => {
+      await beforeSend();
+      throw new Error("connection reset");
+    };
+
+    await runDuePosts({ linkedin: crashAfter, facebook: crashAfter, demo: crashAfter });
+
+    expect(await load(post.id)).toMatchObject({ status: "failed", outcome_unknown: true });
   });
 });

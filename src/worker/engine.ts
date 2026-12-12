@@ -3,13 +3,16 @@ import { config } from "@/lib/config";
 import { getConnection, isExpired, readAccessToken, type Connection } from "@/lib/connections";
 import { db, transaction } from "@/lib/db";
 import { classifyNetworkError } from "@/lib/platforms/shared";
-import { PLATFORM_LABEL, type Platform, type Publisher, type PublishResult } from "@/lib/platforms/types";
+import { PLATFORM_LABEL, type Platform, type Publisher, type SettledResult } from "@/lib/platforms/types";
 import { log } from "@/lib/log";
+import { loadPostImages } from "@/lib/media";
 import { addEvent, type EventLevel, type PostRow } from "@/lib/posts";
 import { retryDelaySeconds } from "@/lib/retry";
 
 /** Comfortably longer than the publish timeout, so a live request keeps its lease. */
 export const LEASE_SECONDS = 90;
+/** Posts with pictures can take longer to upload, so they hold the lease longer. */
+const MEDIA_LEASE_SECONDS = 300;
 
 export type Publishers = Record<Platform | "demo", Publisher>;
 
@@ -71,7 +74,7 @@ export async function recoverStalePosts(): Promise<number> {
   });
 }
 
-type Preflight = { ok: true; token: string; connection: Connection } | { ok: false; result: PublishResult };
+type Preflight = { ok: true; token: string; connection: Connection } | { ok: false; result: SettledResult };
 
 async function preflight(post: PostRow): Promise<Preflight> {
   const fail = (code: string, message: string): Preflight => ({
@@ -98,18 +101,37 @@ export async function processPost(post: PostRow, publishers: Publishers): Promis
   const ready = await preflight(post);
   if (!ready.ok) return applyResult(post, ready.result);
 
-  // Written before the request leaves: this is what makes crashes safe.
-  const { rowCount } = await db().query(
-    `UPDATE posts SET send_started_at = now()
-     WHERE id = $1 AND lock_token = $2 AND status = 'processing' AND lock_expires_at > now()`,
-    [post.id, post.lock_token],
-  );
-  if (!rowCount) {
+  const images = await loadPostImages(post.id);
+
+  // Written before the request that creates the post leaves: this is what makes crashes safe.
+  // Uploading pictures happens earlier and is safe to repeat, so it is not covered by this mark.
+  let sendStarted = false;
+  const markSend = async () => {
+    const { rowCount } = await db().query(
+      `UPDATE posts SET send_started_at = now()
+       WHERE id = $1 AND lock_token = $2 AND status = 'processing' AND lock_expires_at > now()`,
+      [post.id, post.lock_token],
+    );
+    sendStarted = Boolean(rowCount);
+    return sendStarted;
+  };
+  if (images.length) {
+    await db().query(
+      "UPDATE posts SET lock_expires_at = now() + make_interval(secs => $3) WHERE id = $1 AND lock_token = $2",
+      [post.id, post.lock_token, MEDIA_LEASE_SECONDS],
+    );
+  } else if (!(await markSend())) {
     log.warn("post.lease_lost", { postId: post.id });
     return;
   }
   const target = post.mode === "demo" ? "the demo simulator" : PLATFORM_LABEL[post.platform];
-  await addEvent(db(), post.id, "attempt", "info", `Attempt ${post.attempt_count}: sending to ${target}`);
+  await addEvent(
+    db(),
+    post.id,
+    "attempt",
+    "info",
+    `Attempt ${post.attempt_count}: ${images.length ? "uploading images and " : ""}sending to ${target}`,
+  );
   log.info("post.attempt", { postId: post.id, attempt: post.attempt_count, platform: post.platform, mode: post.mode });
 
   const result = await publishers[post.mode === "demo" ? "demo" : post.platform]({
@@ -119,8 +141,20 @@ export async function processPost(post: PostRow, publishers: Publishers): Promis
     content: post.content,
     scenario: post.simulate_scenario,
     attempt: post.attempt_count,
-  }).catch((error) => classifyNetworkError(error, PLATFORM_LABEL[post.platform]));
+    images,
+    // Posts without pictures were marked above, so for them this has nothing left to do.
+    beforeSend: images.length ? markSend : async () => true,
+  }).catch((error): SettledResult =>
+    // Before the post is created there is nothing to be unsure about, so just try again.
+    images.length && !sendStarted
+      ? { kind: "retryable", code: "UPLOAD_CRASH", message: "Something went wrong while preparing the images. Nothing was posted." }
+      : classifyNetworkError(error, PLATFORM_LABEL[post.platform]),
+  );
 
+  if (result.kind === "aborted") {
+    log.warn("post.lease_lost", { postId: post.id });
+    return;
+  }
   await applyResult(post, result);
 }
 
@@ -132,7 +166,7 @@ type Outcome = {
   delaySeconds?: number;
 };
 
-function decide(post: PostRow, result: PublishResult): Outcome {
+function decide(post: PostRow, result: SettledResult): Outcome {
   switch (result.kind) {
     case "published":
       return {
@@ -178,7 +212,7 @@ function decide(post: PostRow, result: PublishResult): Outcome {
   }
 }
 
-async function applyResult(post: PostRow, result: PublishResult): Promise<void> {
+async function applyResult(post: PostRow, result: SettledResult): Promise<void> {
   const outcome = decide(post, result);
   const urn = result.kind === "published" ? result.urn : null;
   const code = result.kind === "published" ? null : result.code;

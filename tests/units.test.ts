@@ -7,6 +7,7 @@ import { classifyResponse } from "@/lib/platforms/linkedin-classify";
 import { escapeCommentary } from "@/lib/platforms/linkedin-format";
 import { classifyNetworkError, parseRetryAfter } from "@/lib/platforms/shared";
 import { redact } from "@/lib/log";
+import { acceptImage, MAX_IMAGE_BYTES, sniffImage } from "@/lib/media";
 import { contentHash } from "@/lib/posts";
 import { retryDelaySeconds } from "@/lib/retry";
 
@@ -198,5 +199,34 @@ describe("engagement numbers", () => {
     expect(at(10).reactions).toBeLessThanOrEqual(at(120).reactions);
     expect(at(120).comments).toBe(at(120).recent.length);
     expect(at(120).source).toBe("demo");
+  });
+});
+
+describe("pictures", () => {
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(32)]);
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]);
+  const gif = Buffer.concat([Buffer.from("GIF89a"), Buffer.alloc(32)]);
+
+  it("recognises pictures by their contents, not their names", () => {
+    expect(sniffImage(jpeg)).toBe("image/jpeg");
+    expect(sniffImage(png)).toBe("image/png");
+    expect(sniffImage(gif)).toBe("image/gif");
+    expect(sniffImage(Buffer.from("<svg onload=alert(1)>"))).toBeNull();
+    expect(sniffImage(Buffer.from("%PDF-1.7"))).toBeNull();
+  });
+
+  it("accepts good pictures and explains what is wrong with bad ones", () => {
+    expect(acceptImage(png, "a.png")).toMatchObject({ mime: "image/png", sha256: expect.any(String) });
+    expect(() => acceptImage(Buffer.alloc(0), "empty.png")).toThrow(/empty/);
+    expect(() => acceptImage(Buffer.from("not a picture"), "x.jpg")).toThrow(/JPG, PNG or GIF/);
+    expect(() => acceptImage(Buffer.concat([jpeg, Buffer.alloc(MAX_IMAGE_BYTES)]), "big.jpg")).toThrow(/larger than 8 MB/);
+  });
+
+  it("treats the same words with different pictures as different posts", () => {
+    expect(contentHash("hello", ["a"])).not.toBe(contentHash("hello"));
+    expect(contentHash("hello", ["a"])).not.toBe(contentHash("hello", ["b"]));
+    expect(contentHash("hello", ["a", "b"])).not.toBe(contentHash("hello", ["b", "a"]));
+    expect(contentHash("hello  world", ["a"])).toBe(contentHash("hello world", ["a"]));
+    expect(contentHash("hello")).toBe(contentHash("hello", [])); // text-only posts are unchanged
   });
 });

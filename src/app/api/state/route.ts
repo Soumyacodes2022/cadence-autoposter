@@ -39,7 +39,7 @@ export const GET = route(async () => {
       expired: isExpired(connection),
     })),
     pageChoice,
-    posts: posts.map(({ post, events }) => ({
+    posts: posts.map(({ post, events, mediaIds }) => ({
       id: post.id,
       platform: post.platform,
       mode: post.mode,
@@ -55,6 +55,7 @@ export const GET = route(async () => {
       remoteId: post.remote_post_id,
       error: post.last_error_message,
       scenario: post.simulate_scenario,
+      images: mediaIds.map((id) => `/api/media/${id}`),
       engagement: engagement.get(post.id) ?? null,
       events: events.map((event) => ({
         type: event.type,

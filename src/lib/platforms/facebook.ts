@@ -1,7 +1,7 @@
 import { config } from "../config";
-import { classifyFacebookResponse } from "./facebook-classify";
-import { classifyNetworkError } from "./shared";
-import type { Publisher } from "./types";
+import { classifyFacebookResponse, classifyFacebookUpload } from "./facebook-classify";
+import { classifyNetworkError, classifyUploadError } from "./shared";
+import type { PublishImage, Publisher } from "./types";
 
 /** Posting to a Page needs these. Personal timelines cannot be posted to by API. */
 export const FACEBOOK_SCOPES = ["pages_show_list", "pages_manage_posts", "pages_read_engagement"];
@@ -12,6 +12,7 @@ export const FACEBOOK_SCOPES = ["pages_show_list", "pages_manage_posts", "pages_
  */
 export const FACEBOOK_ENGAGEMENT_SCOPE = "pages_read_user_content";
 export const PUBLISH_TIMEOUT_MS = 20_000;
+const UPLOAD_TIMEOUT_MS = 60_000;
 
 const graph = () => `https://graph.facebook.com/${config.facebookApiVersion}`;
 
@@ -89,17 +90,56 @@ export async function facebookPages(userToken: string): Promise<FacebookPage[]> 
     }));
 }
 
-export const publishToFacebook: Publisher = async ({ accessToken, accountId, content, attempt }) => {
+const extension = (mime: string) => (mime === "image/png" ? "png" : mime === "image/gif" ? "gif" : "jpg");
+
+function photoForm(image: PublishImage, fields: Record<string, string>) {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) form.append(key, value);
+  form.append("source", new Blob([new Uint8Array(image.data)], { type: image.mime }), `image.${extension(image.mime)}`);
+  return form;
+}
+
+export const publishToFacebook: Publisher = async ({ accessToken, accountId, content, attempt, images, beforeSend }) => {
+  const page = encodeURIComponent(accountId);
   try {
-    const response = await fetch(`${graph()}/${encodeURIComponent(accountId)}/feed`, {
+    // One picture: a single call both uploads it and creates the post.
+    if (images.length === 1) {
+      if (!(await beforeSend())) return { kind: "aborted" };
+      const response = await fetch(`${graph()}/${page}/photos`, {
+        method: "POST",
+        body: photoForm(images[0]!, { caption: content, published: "true", access_token: accessToken }),
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+        redirect: "error",
+      });
+      return classifyFacebookResponse(response.status, await response.text().catch(() => ""), attempt);
+    }
+
+    // Several pictures: upload each unpublished, then create one post that attaches them all.
+    const photoIds: string[] = [];
+    for (const image of images) {
+      const response = await fetch(`${graph()}/${page}/photos`, {
+        method: "POST",
+        body: photoForm(image, { published: "false", access_token: accessToken }),
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+        redirect: "error",
+      }).catch((error) => error as Error);
+      if (response instanceof Error) return classifyUploadError(response, "Facebook");
+      const uploaded = classifyFacebookUpload(response.status, await response.text().catch(() => ""));
+      if (!uploaded.ok) return uploaded.result;
+      photoIds.push(uploaded.id);
+    }
+
+    if (!(await beforeSend())) return { kind: "aborted" };
+    const form = new URLSearchParams({ message: content, access_token: accessToken });
+    photoIds.forEach((id, index) => form.set(`attached_media[${index}]`, JSON.stringify({ media_fbid: id })));
+    const response = await fetch(`${graph()}/${page}/feed`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ message: content, access_token: accessToken }),
+      body: form,
       signal: AbortSignal.timeout(PUBLISH_TIMEOUT_MS),
       redirect: "error",
     });
-    const body = await response.text().catch(() => "");
-    return classifyFacebookResponse(response.status, body, attempt);
+    return classifyFacebookResponse(response.status, await response.text().catch(() => ""), attempt);
   } catch (error) {
     return classifyNetworkError(error, "Facebook");
   }

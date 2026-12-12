@@ -15,6 +15,14 @@ export async function api<T = unknown>(path: string, method: "GET" | "POST" | "D
   return data as T;
 }
 
+/** Sends a form that includes files. The browser sets the multipart headers itself. */
+export async function apiForm<T = unknown>(path: string, body: FormData) {
+  const response = await fetch(path, { method: "POST", body, cache: "no-store" });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error?.message ?? "Request failed. Please try again.");
+  return data as T;
+}
+
 /** Polls the server so status changes made by the worker appear on their own. */
 export function useAppState(intervalMs = 1500) {
   const [state, setState] = useState<AppState | null>(null);
