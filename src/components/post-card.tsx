@@ -57,7 +57,7 @@ export function PostCard({
   return (
     <article className="relative h-full overflow-hidden rounded-card border border-line bg-paper p-5 shadow-soft transition-shadow duration-300 hover:shadow-lift">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <PlatformMark platform={post.platform} className="size-7 rounded-lg" />
+        <PlatformMark platform={post.platform} className="size-7" />
         <StatusPill post={post} retrying={retrying} />
         {post.mode === "demo" && (
           <span className="rounded-full bg-lilac px-2 py-0.5 text-[11px] font-medium text-plum">Demo</span>

@@ -144,7 +144,7 @@ export function Composer({
                   on ? "border-evergreen-600 bg-evergreen-50 text-evergreen" : "border-line bg-white text-quiet hover:border-line-strong",
                 )}
               >
-                <PlatformMark platform={platform} className="size-7 rounded-full" />
+                <PlatformMark platform={platform} className="size-7" />
                 {PLATFORM_LABEL[platform]}
                 <span className="grid size-4 place-items-center">
                   <AnimatePresence initial={false}>

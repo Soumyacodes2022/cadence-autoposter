@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/brand/cadence-lockup.png" alt="Cadence: Schedule, Publish, Grow" width="640"></p>
+
 # Cadence
 
 Write a post once, schedule it, and Cadence publishes it to **LinkedIn** and **Facebook** at the right time. If a service has a hiccup, it waits and tries again. It never posts the same thing twice.
@@ -198,3 +200,4 @@ Any host that can run one container and a PostgreSQL database will do. A [Docker
 - Text posts only for now. No images or links with previews.
 - LinkedIn posts are public. Facebook posts go to the chosen Page.
 - Built with Next.js, PostgreSQL and the same animation toolkit as the Growth Creator Platform.
+- The LinkedIn and Facebook logos belong to their owners and are used only to identify those services.

@@ -78,7 +78,7 @@ export function Studio({ brandLogo }: { brandLogo: string | null }) {
         <CadenceMark />
         <div>
           <p className="font-display text-2xl leading-none">Cadence</p>
-          <p className="mt-1 text-xs text-faint">Scheduled publishing</p>
+          <p className="mt-1 text-xs text-faint">Schedule · Publish · Grow</p>
         </div>
         {state && (
           <motion.span
