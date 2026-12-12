@@ -13,6 +13,21 @@ Write a post once, schedule it, and Cadence publishes it to **LinkedIn** and **F
 - **Watch it happen.** Each post moves through *Scheduled → Sending → Published* (or *Failed*), live on the page.
 - **Handles trouble for you.** Temporary errors are retried with longer and longer waits. Real errors stop and tell you why.
 
+## Assessment checklist
+
+| Asked for | Where to find it |
+| --- | --- |
+| LinkedIn OAuth connection | **Connect LinkedIn** on the first screen ([oauth.ts](src/lib/oauth.ts)). Facebook works the same way. |
+| Post content and a scheduled date and time | The composer: write the text, add pictures, pick when. |
+| Posts stored in a database | PostgreSQL, [db/schema.sql](db/schema.sql) ([diagram below](#database)) |
+| Background worker publishes at the scheduled time | [src/worker/](src/worker/engine.ts), started by `npm run dev` |
+| Secure token storage | Encrypted before saving, never sent to the browser ([crypto.ts](src/lib/crypto.ts)) |
+| Retries with increasing delays | 30 seconds, 1, 2 and 4 minutes, five attempts ([retry.ts](src/lib/retry.ts)) |
+| No duplicate posts | [Four layers, explained below](#keeping-its-promises) |
+| Error handling and logging | Every failure explained on the post, JSON logs in the terminal, a timeline per post |
+| Statuses: scheduled, processing, published, failed | Shown live on every post card |
+| Setup instructions, diagrams, schema | This README, [How it works](#how-it-works), [Database](#database) |
+
 ## Run it
 
 You need [Node.js](https://nodejs.org) 22 or newer. Nothing else: no Docker, no database to install.
@@ -182,6 +197,17 @@ stateDiagram-v2
 ## Database
 
 PostgreSQL. The full definition is in [db/schema.sql](db/schema.sql).
+
+```mermaid
+erDiagram
+  workspaces ||--o{ connections : "has"
+  workspaces ||--o{ posts : "owns"
+  workspaces ||--o{ media : "stores"
+  posts ||--o{ post_events : "history"
+  posts ||--o| post_metrics : "latest numbers"
+  posts ||--o{ post_media : "pictures"
+  media ||--o{ post_media : "used by"
+```
 
 | Table | Holds |
 | --- | --- |
